@@ -1,3 +1,11 @@
+faultlens (1.2.2) stable; urgency=medium
+
+  * Add terminal text and table row copying.
+  * Give source-specific collection failure explanations.
+  * Use the selected investigation period for service logs.
+
+ -- mfuryto <34251082+mfuryto@users.noreply.github.com>  Tue, 08 Dec 2026 00:00:00 +0000
+
 faultlens (1.2.1) stable; urgency=medium
 
   * Assess supported per-port INPUT policy with explicit conditions and scope.

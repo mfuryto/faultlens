@@ -54,6 +54,25 @@ class ServiceWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(screen.query_one('#service-logs',Button).is_mounted)
             await pilot.press('escape','escape');self.assertEqual(1,len(app.screen_stack))
 
+    async def test_service_dialog_uses_selected_investigate_period_on_open_and_refresh(self):
+        calls=[]
+        async def collector(unit,**period):
+            from faultlens.service import collect
+            calls.append(period)
+            return collect(unit,ServiceRunner(),**period)
+        app=self.app(collector)
+        start=1767225600000000
+        end=start+2
+        async with app.run_test(size=(105,32)) as pilot:
+            app.start_investigation('period',start=start,end=end)
+            await self.ready(pilot,lambda:app.page==5)
+            screen=await self.open_service(app,pilot)
+            await self.ready(pilot,lambda:screen.report is not None)
+            self.assertIn('(inclusive)',str(screen.query_one('#service-explanation',Static).render()))
+            await pilot.press('r')
+            await self.ready(pilot,lambda:len(calls)==2 and screen.report is not None)
+            self.assertEqual([dict(since_us=start,until_us=end)]*2,calls)
+
     async def test_loading_cancellation_releases_worker_and_preserves_parent(self):
         started=asyncio.Event();cancelled=asyncio.Event()
         async def collector(unit):
@@ -81,9 +100,9 @@ class ServiceWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             screen=await self.open_service(app,pilot)
             await self.ready(pilot,lambda:screen.collection_task is None)
             self.assertIsNone(screen.report)
-            self.assertIn('No fault or absence',str(screen.query_one('#service-explanation',Static).render()))
+            self.assertIn('collection options or report could not be validated',str(screen.query_one('#service-explanation',Static).render()))
             await pilot.press('r');await self.ready(pilot,lambda:screen.report is not None)
-            self.assertIn('logs unavailable',str(screen.query_one('#service-explanation',Static).render()))
+            self.assertIn('source query timed out',str(screen.query_one('#service-explanation',Static).render()))
             self.assertTrue(screen.query_one('#service-logs',Button).disabled)
             self.assertFalse(screen.query_one('#service-original',Button).disabled)
 

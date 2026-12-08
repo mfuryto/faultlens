@@ -33,6 +33,21 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         async def service_collector(unit):return service_report(unit)
         app=FaultlensApp(initial_collect=False,service_collector=service_collector); app.snapshots[0]=status_report(); return app
 
+    async def test_copy_raw_evidence_and_table_row(self):
+        app=self.app()
+        async with app.run_test(size=(100,30)) as pilot:
+            await app.push_screen(RawDialog({'message':'example evidence'}))
+            await pilot.press('f6')
+            self.assertEqual('message\t"example evidence"',app.clipboard)
+
+            await pilot.press('enter')
+            await pilot.mouse_down('#scalar-value',offset=(1,0))
+            await pilot.hover('#scalar-value',offset=(7,0))
+            await pilot.mouse_up('#scalar-value',offset=(7,0))
+            await pilot.press('ctrl+c')
+            self.assertEqual('example',app.clipboard)
+            self.assertIsInstance(app.screen,RawDialog)
+
     async def test_arrows_change_tabs_and_row_selection_opens_a_dialog_not_a_field_tree(self):
         app=self.app()
         async with app.run_test(size=(100,30)) as pilot:

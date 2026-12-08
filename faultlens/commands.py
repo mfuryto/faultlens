@@ -213,12 +213,19 @@ class CommandRunner:
                 '--property='+','.join(SERVICE_PROPERTIES),'--',unit],utc=True)
         except (OSError,ValueError,UnicodeError,subprocess.SubprocessError): return Result('unavailable')
 
-    def read_service_journal(self, unit):
+    def read_service_journal(self, unit, *, since_us=None, until_us=None):
         validate_service_unit(unit)
+        validate_window(since_us,until_us)
+        if (since_us is None)!=(until_us is None):
+            raise ValueError('Service period requires both time boundaries')
+        scope=['--boot=0'] if since_us is None else [
+            f'--{label}=@{value//1000000}.{value%1000000:06d}'
+            for label,value in (('since',since_us),('until',until_us))
+        ]
         executable=trusted_tool('journalctl')
         if executable is None: return Result('missing')
         try:
-            return _capture([executable,'--system','--boot=0','--unit='+unit,'--lines=201',
+            return _capture([executable,'--system',*scope,'--unit='+unit,'--lines=201',
                 '--output=json','--no-pager','--quiet',
                 '--output-fields=MESSAGE,MESSAGE_ID,_TRANSPORT,_PID,_COMM,_UID,PRIORITY,_BOOT_ID,_SYSTEMD_UNIT,UNIT,OBJECT_SYSTEMD_UNIT,COREDUMP_UNIT,_SYSTEMD_INVOCATION_ID,INVOCATION_ID,JOB_RESULT'],utc=True)
         except (OSError,ValueError,UnicodeError,subprocess.SubprocessError): return Result('unavailable')

@@ -9,6 +9,28 @@ import sys
 MAX_OUTPUT=8*1024*1024
 
 
+class CollectionError(ValueError):
+    """A collection failure with a safe operator-facing explanation."""
+
+
+def failure_message(source, error):
+    if isinstance(error,CollectionError):
+        reason=str(error)
+    elif isinstance(error,PermissionError):
+        reason='permission denied while starting the collector'
+    elif isinstance(error,TimeoutError):
+        reason='collection timed out'
+    elif isinstance(error,FileNotFoundError):
+        reason='collector executable could not be found'
+    elif isinstance(error,OSError):
+        reason='collector could not be started'
+    elif isinstance(error,ValueError):
+        reason='collection options or report could not be validated'
+    else:
+        reason='collection failed unexpectedly'
+    return f'{source} unavailable: {reason}. Press r to retry.'
+
+
 def arguments(page,settings):
     commands=('status','health','network','security','incidents','diagnose')
     if type(page) is not int or not 0<=page<len(commands): raise ValueError('Not a source page')
@@ -59,16 +81,23 @@ async def bounded_read(stream,limit):
         chunk=await stream.read(min(65536,limit-len(data)+1))
         if not chunk: return bytes(data)
         data.extend(chunk)
-        if len(data)>limit: raise ValueError('Collection output limit')
+        if len(data)>limit: raise CollectionError('collection exceeded the output limit')
 
 
 async def collect(page,settings):
     return await collect_arguments(arguments(page,settings))
 
 
-async def collect_service(unit):
+async def collect_service(unit, *, since_us=None, until_us=None):
     from .commands import validate_service_unit
-    return await collect_arguments(['service','--unit',validate_service_unit(unit),'--json'])
+    from .journal import validate_window
+    validate_window(since_us,until_us)
+    if (since_us is None)!=(until_us is None):
+        raise ValueError('Service period requires both time boundaries')
+    args=['service','--unit',validate_service_unit(unit),'--json']
+    if since_us is not None:
+        args+=['--since-us',str(since_us),'--until-us',str(until_us)]
+    return await collect_arguments(args)
 
 
 async def collect_ssh(*,window='boot',since_us=None,until_us=None,system_journal=False):
@@ -111,10 +140,10 @@ async def collect_arguments(args):
         async with asyncio.timeout(60):
             output,_=await asyncio.gather(*tasks)
             code=await process.wait()
-        if code!=0: raise ValueError('Collection unsuccessful')
+        if code!=0: raise CollectionError(f'collector exited with status {code}')
         value=json.loads(output.decode('utf-8'),parse_constant=lambda _:(_ for _ in ()).throw(ValueError('Nonfinite output')))
         if not isinstance(value,dict) or value.get('schema_version')!=1 or value.get('command')!=args[0]:
-            raise ValueError('Invalid collection report')
+            raise CollectionError('collector returned an invalid report')
         return value
     finally:
         # Let native command finally blocks clean up their child groups before force.

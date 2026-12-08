@@ -253,12 +253,13 @@ class ServiceDialog(ModalScreen):
     def __init__(self,entry,data):
         super().__init__(); self.entry=entry; self.data=data
         self.report=None; self.collection_task=None
+        self.period={}
 
     def compose(self):
         with Vertical(classes='dialog'):
             yield Static(literal(self.entry.original['unit']),classes='dialog-title')
             with VerticalScroll():
-                yield Static('Loading service status and current-boot unit logs...',id='service-explanation',markup=False)
+                yield Static('',id='service-explanation',markup=False)
             yield Static('Read-only system service query; existing access only. r refreshes; Esc returns.',classes='hint',markup=False)
             with ActionBar(classes='buttons'):
                 yield Button('Messages',id='service-messages',disabled=True,variant='primary')
@@ -267,19 +268,23 @@ class ServiceDialog(ModalScreen):
                 yield Button('Back',id='service-back')
             with ActionBar(classes='buttons'):yield Button('Evidence',id='service-evidence',disabled=True)
 
-    def on_mount(self): self.action_retry()
+    def on_mount(self):
+        settings=self.app.session.settings
+        if settings.investigation_mode=='period' and settings.since_us and settings.until_us:
+            self.period=dict(since_us=int(settings.since_us),until_us=int(settings.until_us))
+        self.action_retry()
 
     def action_retry(self):
         if self.collection_task is not None: return
         self.report=None
-        self.query_one('#service-explanation',Static).update('Loading service status and current-boot unit logs...')
+        self.query_one('#service-explanation',Static).update('Loading current service status and '+('unit logs for the Investigate period...' if self.period else 'current-boot unit logs...'))
         for name in ('service-messages','service-logs','service-original','service-evidence'): self.query_one('#'+name,Button).disabled=True
         self.collection_task=asyncio.create_task(self.load_service())
 
     async def load_service(self):
         try:
             from .service import view
-            value=await self.app.service_collector(self.entry.original['unit'])
+            value=await self.app.service_collector(self.entry.original['unit'],**self.period)
             explanation=Text(detail_text(view(value)))
             self.query_one('#service-explanation',Static).update(explanation)
             self.report=value
@@ -289,10 +294,9 @@ class ServiceDialog(ModalScreen):
             self.query_one('#service-evidence',Button).disabled=False
             self.query_one('#service-messages' if value['journal_records'] else '#service-original',Button).focus()
         except asyncio.CancelledError: raise
-        except (OSError,ValueError,TimeoutError):
-            self.query_one('#service-explanation',Static).update('Service investigation unavailable within collection limits. No fault or absence of faults was established. r retries; Esc returns.')
-        except Exception:
-            self.query_one('#service-explanation',Static).update('Service investigation failed unexpectedly. No replacement evidence was retained. Use the explicit service CLI command to check the source.')
+        except Exception as error:
+            message=ui_collection.failure_message('Service '+self.entry.original['unit'],error)
+            self.query_one('#service-explanation',Static).update(message+' Esc returns.')
         finally: self.collection_task=None
 
     async def on_unmount(self):
@@ -386,9 +390,10 @@ class SshStatisticsDialog(ModalScreen):
                 if not self.active_read.done() and not self.active_read.cancelling():self.active_read.cancel()
                 await asyncio.gather(self.active_read,return_exceptions=True)
                 if self.pending is None:raise
-            except Exception:
+            except Exception as error:
                 if generation==self.generation and self.is_mounted:
-                    self.query_one('#'+self.domain+'-explanation',Static).update(self.report_heading+' unavailable. No assessment could be established. r retries; Esc returns. The explicit '+self.domain+' CLI command can explain source availability.')
+                    message=ui_collection.failure_message(self.report_heading,error)
+                    self.query_one('#'+self.domain+'-explanation',Static).update(message+' Esc returns.')
             finally:self.active_read=None
 
     async def on_unmount(self):
@@ -711,7 +716,8 @@ class FaultlensApp(App):
               Binding('N','previous_match','Previous match'),Binding('?','help','Help'),Binding('s','summary','Summary'),
               Binding('left','previous_tab','Previous section',priority=True),
               Binding('right','next_tab','Next section',priority=True),
-              Binding('escape','cancel','Cancel collection'),Binding('ctrl+c','interrupt','Interrupt',priority=True)]
+              Binding('escape','cancel','Cancel collection'),Binding('ctrl+c','interrupt','Copy / interrupt',priority=True),
+              Binding('f6','copy_row','Copy row',priority=True)]
 
     def __init__(self,session=None,collector=None,initial_collect=True,settings_store=None,settings_status='',service_collector=None,ssh_collector=None,firewall_collector=None,ports_collector=None):
         super().__init__(); self.session=session or Session(); self.collector=collector or ui_collection.collect
@@ -913,12 +919,9 @@ class FaultlensApp(App):
         except asyncio.CancelledError:
             self.collection_states[page]='cancelled'
             cancelled=True; self.notice='Collection cancelled. Press r to retry; no replacement snapshot retained.'
-        except (OSError,ValueError,TimeoutError):
+        except Exception as error:
             self.collection_states[page]='failed'
-            self.notice='Collection unavailable within source limits; no evidence was guessed.'
-        except Exception:
-            self.collection_states[page]='failed'
-            self.notice='Collection failed unexpectedly. Try the explicit CLI command; no replacement evidence retained.'
+            self.notice=ui_collection.failure_message(TABS[page],error)
         finally:
             self.job=None
             if self.is_running:
@@ -929,7 +932,22 @@ class FaultlensApp(App):
         if self.job is not None:
             self.job.cancel(); await self.job
     async def action_quit(self): self.closing=True; await self.action_cancel(); self.exit(0)
-    async def action_interrupt(self): self.closing=True; await self.action_cancel(); self.exit(130)
+    async def action_interrupt(self):
+        focused=self.screen.focused
+        if isinstance(focused,Input) and focused.selected_text:
+            self.copy_to_clipboard(focused.selected_text)
+            return
+        selected=self.screen.get_selected_text()
+        if selected:
+            self.copy_to_clipboard(selected)
+            return
+        self.closing=True; await self.action_cancel(); self.exit(130)
+
+    def action_copy_row(self):
+        table=self.screen.focused
+        if isinstance(table,DataTable) and 0 <= table.cursor_row < table.row_count:
+            cells=table.get_row_at(table.cursor_row)
+            self.copy_to_clipboard('\t'.join(cell.plain if isinstance(cell,Text) else str(cell) for cell in cells))
     async def on_unmount(self): self.closing=True; await self.action_cancel()
 
     def selected(self):
@@ -1112,7 +1130,8 @@ class FaultlensApp(App):
         from .workspace import Entry
         detail={'Navigation':['Left/Right changes main sections; Up/Down selects rows; Enter opens a record or source.',
             'Esc closes a dialog or cancels collection; e opens unchanged original evidence; r explicitly refreshes.',
-            'Search moves the table cursor without filtering. q quits; Ctrl-C interrupts and restores the terminal.'],
+            'Search moves the table cursor without filtering. q quits.',
+            'Ctrl-C copies marked text or interrupts if there is no selection. F6 copies the highlighted table row.'],
             'Questions':['Investigate offers Problems now, A selected period, and Before restart. Boot is an optional filter.',
             'Period queries may cross restarts. Current readings cannot establish past conditions.'],
             'Collection':['Source sections load when opened and reuse their snapshot; r refreshes. Changed options load on the next visit.',

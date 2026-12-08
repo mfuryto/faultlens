@@ -5,7 +5,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from faultlens.ui_collection import arguments,collect,bounded_read
+from faultlens.ui_collection import CollectionError,arguments,collect,bounded_read,failure_message
 from faultlens.tui_model import Settings,Session
 
 
@@ -43,6 +43,17 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_output_bound_does_not_accept_a_successful_prefix(self):
         reader=asyncio.StreamReader(); reader.feed_data(b'x'*65); reader.feed_eof()
         with self.assertRaises(ValueError): await bounded_read(reader,64)
+
+    def test_failure_messages_name_source_and_known_reason_without_raw_error(self):
+        for error,reason in (
+            (PermissionError('private path'),'permission denied'),
+            (TimeoutError('private path'),'timed out'),
+            (CollectionError('collection exceeded the output limit'),'output limit'),
+        ):
+            message=failure_message('History',error)
+            self.assertIn('History',message)
+            self.assertIn(reason,message)
+            self.assertNotIn('private path',message)
 
     async def run_report(self,script):
         real=asyncio.create_subprocess_exec; calls=[]

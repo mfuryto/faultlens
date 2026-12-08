@@ -54,15 +54,15 @@ faultlens service --unit apparmor.service --json
 In the workspace, open Health → Failed services → a service row with Enter. Status
 and logs load on entry. Read the reported error, its meaning and next step; open
 **Logs** for surrounding messages or **Original fields** for exact references.
-`r` refreshes and Esc returns/cancels. This is an explicit current-system-service
-inquiry: it does not reuse an unrelated Investigate time range or boot setting.
+`r` refreshes and Esc returns/cancels. In the workspace, **Investigate → A selected
+period** sets the log bounds for service views. The service view displays the queried
+period alongside the current manager state.
 
-The reader queries structured `systemctl show` properties and the last 200 accessible
-current-boot system-journal records for one literal service name. A month-old startup
-failure can remain visible in a long-running boot; this query has no recent-time
-cutoff. Manager messages about the unit are included. Earlier boots, rotated records,
-other namespaces, arbitrary files and service-control operations are outside this
-reader. Existing permissions still apply; unavailable logs never mean no errors.
+The reader queries structured `systemctl show` properties and up to 200 accessible
+system-journal records for one literal service name, including manager messages
+about the unit. The CLI defaults to the current boot. Supply both `--since` and
+`--until` with explicit time zones to query an inclusive period across visible
+boots. Existing journal permissions and retention determine coverage.
 
 AppArmor include-open failures and loader numeric errors have separate message
 explanations. The source-reported profile, line and include are shown as data; they

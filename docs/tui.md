@@ -44,8 +44,14 @@ permissions. No elevation, account/group changes or host configuration writes oc
 | /, n, N | Literal table search; next / previous match without filtering rows |
 | Ctrl-Left / Ctrl-Right | Previous / next batch in a source-record dialog |
 | q | Quit; in the raw evidence browser, close that browser |
-| Ctrl-C | Cancel collection and quit with 130, restoring the terminal |
+| Ctrl-C | Copy marked text. With no selection, cancel collection and quit with 130 |
+| F6 | Copy the highlighted row in the focused table |
 | ? | Keyboard, collection and confidence help |
+
+Drag over text in an explanation or an open evidence record to mark it. Copying
+uses the terminal's OSC 52 clipboard support. If your terminal blocks OSC 52,
+use its own selection and copy shortcut. Many Linux terminals let you hold Shift
+while dragging to select text even when FaultLens handles mouse input.
 
 Within an input dialog, arrow keys edit the input instead of switching sections.
 Enter applies validated session options; Esc cancels. Boolean collection options
@@ -331,10 +337,11 @@ messages show the actual error, meaning and a suggested investigation step.
 **Logs** opens all retained messages with timestamps; **Original fields** keeps exact
 source data. Use `r` to refresh and Esc to return or cancel a pending read.
 
-The service reader selects the current system boot and at most 200 records, using
-existing system-journal access. It has no recent-time cutoff, so old startup errors
-in a long-running boot can be examined. It does not restart services, load profiles,
-repair files or grant access. Status and log availability remain independent.
+The service view uses the inclusive start and end from **Investigate → A selected
+period** for its system journal query. The period can span multiple boots. In other
+investigation modes, the service view reads the current boot. It shows the current
+manager state alongside up to 200 retained log records. Existing journal access
+determines what is available. Status and log availability remain independent.
 See the [service commands and collection limits](cli-reference.md#investigate-one-failed-service).
 
 ## General service workflow (development after 1.0.1)
