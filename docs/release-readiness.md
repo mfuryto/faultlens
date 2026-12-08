@@ -1,3 +1,15 @@
+# Faultlens 1.2.2 release scope
+
+Version 1.2.2 adds terminal text and table row copying, more specific collection
+failure messages, and service journal queries for the selected Investigate period.
+The current manager state remains a separate observation. The dependency lock is
+unchanged. See the [exact-lock advisory audit](security/dependency-audit-1.2.2.json).
+
+Build the downloadable Debian package and corresponding source from the checked
+main commit. Verify the offline rebuild, qualify the exact package on Debian 12
+and Ubuntu 24.04, and compare the uploaded assets against the local checksums
+before publishing.
+
 # Faultlens 1.2.1 release scope and qualification
 
 The owner authorized official GitHub publication on 2026-11-23. This patch release
