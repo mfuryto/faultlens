@@ -12,9 +12,10 @@ Use only `staging` and `main`. Develop on `staging` and open a pull request to `
 Dependabot version PRs are paused to avoid creating extra branches; review alerts
 and apply dependency updates manually on staging. Main requires a pull request and
 passing baseline, Debian/Ubuntu package, analysis and CodeQL findings checks, and resolved conversations. Staging accepts
-direct development pushes; force pushes and branch deletion are blocked on both
-branches. Main keeps linear history; staging permits synchronization merges from main
-so reviewed squash merges do not reappear in later PR diffs. This is a solo-maintainer project: independent approval and code-owner approval
+direct development pushes. Force pushes and branch deletion are blocked on both
+branches. Merge the staging PR with a merge commit after the required checks pass.
+Then fast-forward staging to that main commit so both branches share the same tip.
+This is a solo-maintainer project: independent approval and code-owner approval
 are not required. The maintainer or an explicitly authorized agent may merge a PR
 only after all required checks pass. Do not bypass required checks.
 

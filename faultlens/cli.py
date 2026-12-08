@@ -284,7 +284,7 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
     parser.add_argument("--version", action="version", version="Faultlens " + __version__)
     parser.add_argument("command", nargs="?", choices=("status", "check", "history", "diagnose", "incidents", "network", "security", "tui", "health", "investigate", "service", "ssh", "firewall", "ports"), default="status")
     parser.add_argument("--window",choices=("boot","hour","day","period"),help="SSH/firewall log window: boot/hour/day/period; firewall defaults to day, ssh to boot.")
-    parser.add_argument('--unit',type=service_unit,help='One literal system .service name to investigate with service; current-boot system logs, no elevation.')
+    parser.add_argument('--unit',type=service_unit,help='One literal system .service name to investigate with service; system logs for the current boot or a selected period.')
     parser.add_argument("--details", action="store_true", help="Show technical measurements, references and source limitations.")
     parser.add_argument("--json", action="store_true", help="Emit structured observations to stdout only.")
     parser.add_argument("--sockets", action="store_true", help="Include current TCP/UDP endpoints with network/security; no remote probes (investigate: now mode only).")
@@ -306,11 +306,11 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
     event_options.add_argument('--no-search-events',action='store_true',help='Disable broader kernel/service searches with investigate.')
     parser.add_argument("--search-ssh", action="store_true", help="Inspect supported SSH authentication reports and failure-burst indicators in the selected inquiry/time scope (investigate/diagnose).")
     start=parser.add_mutually_exclusive_group()
-    start.add_argument('--since',dest='since_us',type=incident_time,help='Inclusive journal start with explicit timezone, e.g. 2026-11-14T22:20:00Z (investigate/diagnose/ssh).')
-    start.add_argument('--since-us',type=receipt_boundary,help='Inclusive start in Unix receipt-time microseconds for all requested journal searches (investigate/diagnose/ssh).')
+    start.add_argument('--since',dest='since_us',type=incident_time,help='Inclusive journal start with explicit timezone, e.g. 2026-11-14T22:20:00Z (investigate/diagnose/ssh/firewall/service).')
+    start.add_argument('--since-us',type=receipt_boundary,help='Inclusive start in Unix receipt-time microseconds for all requested journal searches (investigate/diagnose/ssh/firewall/service).')
     end=parser.add_mutually_exclusive_group()
-    end.add_argument('--until',dest='until_us',type=incident_time,help='Inclusive journal end with explicit timezone (investigate/diagnose/ssh).')
-    end.add_argument('--until-us',type=receipt_boundary,help='Inclusive end in Unix receipt-time microseconds for all requested journal searches (investigate/diagnose/ssh).')
+    end.add_argument('--until',dest='until_us',type=incident_time,help='Inclusive journal end with explicit timezone (investigate/diagnose/ssh/firewall/service).')
+    end.add_argument('--until-us',type=receipt_boundary,help='Inclusive end in Unix receipt-time microseconds for all requested journal searches (investigate/diagnose/ssh/firewall/service).')
     parser.add_argument("--boot-count", type=overview_count, help="Summarize 1–7 newest visible previous boots (incidents only; default 3).")
     parser.add_argument("--include-current", action="store_true", help="Include the current visible boot in incidents selection.")
     parser.add_argument("--show-evidence", action="store_true", help="Show retained original evidence locally (investigate/diagnose/service/ssh).")
@@ -347,12 +347,14 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
         parser.error("Extended resource context requires diagnose with --atop-date.")
     if (args.boot_count is not None or args.include_current) and args.command != "incidents":
         parser.error("Overview selection is supported only with incidents.")
+    if args.command=='service' and (args.since_us is None)!=(args.until_us is None):
+        parser.error('Service period requires both --since and --until.')
     if args.since_us is not None and args.until_us is not None and args.since_us > args.until_us:
         parser.error("Journal start boundary must not exceed the end boundary.")
-    if args.since_us is not None and args.command not in {"diagnose","investigate","ssh","firewall"}:
-        parser.error("Journal time boundaries are supported only with investigate, diagnose, ssh or firewall.")
-    if args.until_us is not None and args.command not in {"diagnose","investigate","ssh","firewall"}:
-        parser.error("Journal time boundaries are supported only with investigate, diagnose, ssh or firewall.")
+    if args.since_us is not None and args.command not in {"diagnose","investigate","ssh","firewall","service"}:
+        parser.error("Journal time boundaries are supported only with investigate, diagnose, ssh, firewall or service.")
+    if args.until_us is not None and args.command not in {"diagnose","investigate","ssh","firewall","service"}:
+        parser.error("Journal time boundaries are supported only with investigate, diagnose, ssh, firewall or service.")
     if args.search_events and args.command not in {"diagnose","investigate"}:
         parser.error("Targeted event search is supported only with diagnose.")
     if args.system_journal and args.command not in {"history", "diagnose", "incidents", "investigate", "ssh", "firewall"}:
@@ -388,7 +390,7 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
                 boot_id=args.boot_id,system_journal=args.system_journal)
         elif args.command=='service':
             from .service import collect
-            data=collect(args.unit,runner)
+            data=collect(args.unit,runner,since_us=args.since_us,until_us=args.until_us)
         elif args.command=='investigate':
             from .workflows import collect
             data=collect(runner,sources=sources,mode=args.mode,boot_index=args.boot,boot_id=args.boot_id,

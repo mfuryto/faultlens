@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.2 — 2026-12-08
+
+- Copy selected text with Ctrl+C and highlighted table rows with F6.
+- Identify failed collection sources and show the known reason for the failure.
+- Use the selected Investigate period for unit logs, including across boots.
+
 ## 1.2.1 — 2026-11-23
 
 - Assess supported new-flow INPUT policy per port with rule order, chain control,

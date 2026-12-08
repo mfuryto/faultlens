@@ -35,7 +35,8 @@ class ServiceRunner:
             StateChangeTimestamp='Thu 2026-01-01 00:00:00 UTC',InvocationID='c'*32)
         return Result('completed','\n'.join(key+'='+value for key,value in values.items())+'\n',0)
 
-    def read_service_journal(self,unit):
+    def read_service_journal(self,unit,**period):
+        self.period=period
         self.calls.append(('journal',unit))
         if self.journal_result is not None:return self.journal_result
         return Result('completed','\n'.join(json.dumps(journal_record(message,index,unit)) for index,message in enumerate(self.messages)),0)
@@ -93,11 +94,18 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(PARSER_ERROR,data['journal_records'][0]['message'])
 
     def test_unavailable_empty_and_independent_sources_are_never_an_all_clear(self):
-        for result in (Result('missing'),Result('timeout'),Result('output_limit'),Result('completed','',1),Result('completed','bad json',0)):
+        for result,reason in (
+            (Result('missing'),'required command is unavailable'),
+            (Result('timeout'),'timed out'),
+            (Result('output_limit'),'output limit'),
+            (Result('completed','',1),'exited with status 1'),
+            (Result('completed','',1,'No journal files were opened due to insufficient permissions.'),'permission denied'),
+            (Result('completed','bad json',0),'could not be validated'),
+        ):
             runner=ServiceRunner();runner.journal_result=result
             data=service.collect('apparmor.service',runner)
             self.assertEqual('partial',data['state']);self.assertEqual([],data['journal_records'])
-            self.assertIn('logs unavailable',service.view(data)['Journal coverage'])
+            self.assertIn(reason,service.view(data)['Journal coverage'])
         runner=ServiceRunner([]);data=service.collect('apparmor.service',runner)
         self.assertEqual('available',data['journal']['state']);self.assertIn('does not rule out a failure',service.view(data)['Journal coverage'])
         runner=ServiceRunner();runner.status_result=Result('unavailable')
@@ -120,6 +128,30 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaises(ValueError):service.records(raw+'\n'+json.dumps(journal_record('Synthetic message',201)),'apparmor.service')
         first=journal_record('Synthetic first');second=journal_record('Synthetic second',1);second['_BOOT_ID']='d'*32
         with self.assertRaises(ValueError):service.records(json.dumps(first)+'\n'+json.dumps(second),'apparmor.service')
+
+    def test_period_passes_through_cli_and_keeps_records_from_multiple_boots(self):
+        first=journal_record('Before restart')
+        second=journal_record('After restart',1)
+        second.update(_BOOT_ID='d'*32,__MONOTONIC_TIMESTAMP='1')
+        runner=ServiceRunner()
+        runner.journal_result=Result('completed','\n'.join(map(json.dumps,(second,first))),0)
+        start=int(first['__REALTIME_TIMESTAMP'])
+        end=int(second['__REALTIME_TIMESTAMP'])
+        output=io.StringIO()
+        args=['service','--unit','apparmor.service','--json','--since-us',str(start),'--until-us',str(end)]
+        self.assertEqual(0,main(args,runner=runner,stdout=output))
+        self.assertEqual(dict(since_us=start,until_us=end),runner.period)
+        data=json.loads(output.getvalue())
+        self.assertEqual(runner.period,data['journal_scope'])
+        self.assertEqual(['Before restart','After restart'],[row['message'] for row in data['journal_records']])
+        with self.assertRaises(ValueError):
+            service.records(json.dumps(first),'apparmor.service',since_us=end,until_us=end)
+        with patch('faultlens.commands.trusted_tool',return_value='/usr/bin/journalctl'),patch('faultlens.commands._capture') as capture:
+            CommandRunner().read_service_journal('apparmor.service',since_us=start,until_us=end)
+        argv=capture.call_args.args[0]
+        self.assertIn('--since=@1767225600.000000',argv)
+        self.assertIn('--until=@1767225600.000001',argv)
+        self.assertNotIn('--boot=0',argv)
 
     def test_property_identity_and_incomplete_or_duplicate_output_are_rejected(self):
         text=ServiceRunner().read_service_properties('apparmor.service').stdout

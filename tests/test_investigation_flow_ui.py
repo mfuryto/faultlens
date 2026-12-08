@@ -93,8 +93,11 @@ class InvestigationFlowWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause(.05)
             table=app.query_one('#grid-6',DataTable)
             table.move_cursor(row=next(i for i,row in enumerate(app.entries[6]) if row.kind=='service_message'))
-            await pilot.pause(.05)
-            preview=str(app.query_one('#selected-evidence-6',Static).render())
+            def preview_text():
+                return str(app.query_one('#selected-evidence-6',Static).render())
+
+            await self.ready(pilot,lambda:'Synthetic worker failure:' in preview_text())
+            preview=preview_text()
             self.assertIn('Synthetic worker failure: [bold]connection refused[/]',preview)
             self.assertIn('\\u001b',preview);self.assertNotIn('\x1b',preview)
             self.assertEqual(message,app.evidence_selection.entry.original['message'])

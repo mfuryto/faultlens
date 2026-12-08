@@ -7,7 +7,7 @@ from . import journal
 from .models import report
 
 LIMITS = [
-    'Current system-manager properties and accessible current-boot system journal only; no elevation.',
+    'Current system-manager properties and accessible system journal within the selected scope; no elevation.',
     'At most 200 retained unit records, 262144 native output bytes and two seconds per command.',
     'The unit query includes manager messages about the unit; it is not an all-system log search.',
     'Properties and logs are sequential snapshots. Logs may describe earlier attempts, not the current invocation.',
@@ -35,27 +35,44 @@ def properties(text, unit):
     return values
 
 
-def records(text, unit):
+def records(text, unit, *, since_us=None, until_us=None):
     if len(text.encode('utf-8'))>journal.MAX_BYTES: raise ValueError('Service journal size limit')
-    rows=[]
+    rows={}
+    boot_lines={}
+    count=0
     for line in text.splitlines():
         if not line.strip(): continue
-        if len(rows)>=201: raise ValueError('Service record count limit')
+        count+=1
+        if count>201: raise ValueError('Service record count limit')
         item=json.loads(line,object_pairs_hook=journal.unique_object,parse_constant=journal.reject_constant)
         journal.bounded_structure(item)
         if not isinstance(item,dict) or not any(item.get(key)==unit for key in
                 ('_SYSTEMD_UNIT','UNIT','OBJECT_SYSTEMD_UNIT','COREDUMP_UNIT')):
             raise ValueError('Journal record belongs to another service')
-        rows.append(item)
-    if not rows: return [],False,0
-    boot=rows[0].get('_BOOT_ID')
-    if not isinstance(boot,str): raise ValueError('Missing service journal boot identity')
-    parsed,_,unsupported=journal.entries(text,boot)
-    by_cursor={row['__CURSOR']:row for row in rows if isinstance(row.get('__CURSOR'),str)}
+        boot=item.get('_BOOT_ID')
+        if not isinstance(boot,str) or not journal.BOOT_ID.fullmatch(boot):
+            raise ValueError('Invalid service journal boot identity')
+        if since_us is None and boot_lines and boot not in boot_lines:
+            raise ValueError('Unexpected service journal boot')
+        boot_lines.setdefault(boot,[]).append(line)
+        cursor=item.get('__CURSOR')
+        if isinstance(cursor,str):
+            if cursor in rows: raise ValueError('Duplicate service journal cursor')
+            rows[cursor]=item
+    parsed=[]
+    unsupported=0
+    for boot,lines in boot_lines.items():
+        entries,_,missing=journal.entries('\n'.join(lines),boot)
+        parsed.extend(entries)
+        unsupported+=missing
+    if since_us is not None:
+        if any(not since_us<=item.realtime_us<=until_us for item in parsed):
+            raise ValueError('Service journal record outside selected period')
+        parsed.sort(key=lambda item:item.realtime_us)
     retained=[]
     for item in parsed[-200:]:
         record=journal.evidence_record(item)
-        original=by_cursor.get(item.cursor,{})
+        original=rows.get(item.cursor,{})
         record['unit_metadata']={key:original[key] for key in ('_SYSTEMD_UNIT','UNIT','OBJECT_SYSTEMD_UNIT',
             'COREDUMP_UNIT','_SYSTEMD_INVOCATION_ID','INVOCATION_ID','JOB_RESULT') if key in original}
         retained.append(record)
@@ -102,23 +119,32 @@ def explain(unit, retained):
     return result
 
 
-def collect(unit, runner=None):
+def collect(unit, runner=None, *, since_us=None, until_us=None):
     validate_service_unit(unit)
+    journal.validate_window(since_us,until_us)
+    if (since_us is None)!=(until_us is None):
+        raise ValueError('Service period requires both time boundaries')
+    period={} if since_us is None else dict(since_us=since_us,until_us=until_us)
     runner=runner or CommandRunner()
     data=report('service',[])
     data.update(unit=unit,state='unavailable',root_cause='Unknown',limitations=list(LIMITS))
+    data['journal_scope']=period or {'window':'current_boot'}
     for key,read,parse in (
         ('status',runner.read_service_properties,properties),
         ('journal',runner.read_service_journal,records),
     ):
-        result=read(unit)
+        options=period if key=='journal' else {}
+        result=read(unit,**options)
         source={'state':'unavailable','command_state':result.state,'returncode':result.returncode,
                 'reason':'command_unsuccessful','properties':{}} if key=='status' else {
                 'state':'unavailable','command_state':result.state,'returncode':result.returncode,
                 'reason':'command_unsuccessful','records':[],'record_limit_reached':False,'unsupported_messages':0}
-        if result.state=='completed' and result.returncode==0:
+        denied=any(phrase in result.stderr.lower() for phrase in ('permission denied','insufficient permissions'))
+        if denied and (result.returncode or (key=='journal' and not result.stdout.strip())):
+            source['command_state']='permission_denied'
+        elif result.state=='completed' and result.returncode==0:
             try:
-                parsed=parse(result.stdout,unit)
+                parsed=parse(result.stdout,unit,**options)
                 if key=='status':source['properties']=parsed
                 else:source.update(zip(('records','record_limit_reached','unsupported_messages'),parsed))
                 source.update(state='available',reason=None)
@@ -136,10 +162,26 @@ def collect(unit, runner=None):
     return data
 
 
+def source_failure(source):
+    if source['reason']=='unsupported_or_over_limit_output':
+        return 'source output could not be validated.'
+    messages={
+        'missing':'required command is unavailable.',
+        'timeout':'source query timed out.',
+        'output_limit':'source query exceeded the output limit.',
+        'permission_denied':'permission denied.',
+    }
+    if source['command_state'] in messages:
+        return messages[source['command_state']]
+    if source['returncode'] is not None:
+        return f"source command exited with status {source['returncode']}."
+    return 'source could not be read.'
+
+
 def view(data):
     from .service_diagnostics import termination
     status=data['status']; logs=data['journal']; values=status['properties']
-    if status['state']!='available': observed='Current service state could not be assessed.'
+    if status['state']!='available': observed='Current service status (systemctl): '+source_failure(status)
     elif values['LoadState']=='not-found': observed='The system manager reports that the unit was not found.'
     else:
         observed='System manager: '+values['ActiveState']+'/'+values['SubState']+'; result '+(values['Result'] or 'unspecified')+'.'
@@ -147,19 +189,23 @@ def view(data):
             observed+=' The manager reports an unsuccessful service execution step.'
             if values['ExecMainCode']=='1' and values['ExecMainStatus']!='0':
                 observed+=' Last reported main-process exit status: '+values['ExecMainStatus']+'.'
-    if logs['state']!='available': coverage='Service logs unavailable; no fault or absence of faults can be established from this source.'
+    scope=data.get('journal_scope',{})
+    from .investigation import utc
+    window='Current boot'
+    if 'since_us' in scope:
+        window=utc(scope['since_us'])+' through '+utc(scope['until_us'])+' (inclusive)'
+    if logs['state']!='available': coverage='Service logs unavailable (journalctl): '+source_failure(logs)
     elif not logs['records']: coverage='No retained service records returned. Access and completeness are unverified; this does not rule out a failure.'
-    else: coverage=str(len(logs['records']))+' retained current-boot unit records; complete history and invocation association are unverified.'
+    else: coverage=str(len(logs['records']))+' retained unit records; complete history and invocation association are unverified.'
     if logs['record_limit_reached']: coverage+=' Earlier records were omitted by the 200-record cap.'
     detail={'Observed':observed,'Description (not an error message)':values.get('Description','Unavailable'),
             'Main-process report':termination(status),
             'Last manager state change (UTC)':values.get('StateChangeTimestamp') or 'Not reported',
-            'Journal coverage':coverage,
+            'Journal scope':window,'Journal coverage':coverage,
             'What it means':data['assessment']['meaning'],
             'Next investigation':data['assessment']['next_steps'],
             'Log invocation context':'; '.join(str(count)+' '+label for label,count in data['invocation_summary'].items())+'. Older attempts are not automatically the current failure.'}
     for index,item in enumerate(data['explanations'][:20],1):
-        from .investigation import utc
         record=data['journal_records'][item['record_index']]
         detail['Report '+str(index)+': '+item['title']]=[
             'Recorded UTC: '+utc(record['reference']['realtime_us']),
