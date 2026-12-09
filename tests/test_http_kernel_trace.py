@@ -70,6 +70,18 @@ class TraceRangeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tcp_bytes_received(sock)
 
+    def test_bpftrace_020_resolves_socket_inode_in_both_probes(self):
+        program = trace_program(('127.0.0.1', 8080), ('127.0.0.1', 49200), 123, 9701, 9876)
+        for probe in ('kretfunc:tcp_sendmsg_locked', 'kretfunc:tcp_recvmsg'):
+            with self.subTest(probe=probe):
+                body = program.split(probe, 1)[1].split('\n}\n', 1)[0]
+                self.assertIn('if ((uint64)$socket != 0)', body)
+                self.assertIn('if ((uint64)$file != 0)', body)
+                self.assertIn('$inode = (struct inode *)$file->f_inode;', body)
+                self.assertRegex(body, r'if \(\(uint64\)\$inode != 0[^\n]*\) \{')
+                self.assertIn('$inode->i_ino', body)
+                self.assertNotIn('->f_inode->i_ino', body)
+
 
 class CaptureTests(unittest.IsolatedAsyncioTestCase):
     def stream(self, data):

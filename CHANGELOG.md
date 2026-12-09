@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.1
+
+- Fix the local HTTP kernel trace program for Ubuntu 24.04's `bpftrace`
+  0.20.2. The installed `faultlens verify-http-trace` command runs both
+  shared-socket verification cases.
+
 ## 1.4.0
 
 - Compare historical host and service baselines across workloads. Show

@@ -9,6 +9,7 @@ import re
 import socket
 import struct
 import sys
+from textwrap import indent
 
 from .commands import ENVIRONMENT, trusted_tool
 from .ui_collection import stop
@@ -71,6 +72,16 @@ def trace_program(server, client, client_pid, client_inode, namespace):
              f'$sk->__sk_common.skc_dport == {socket.htons(port(client[1]))} && '
              f'$sk->__sk_common.skc_net.net->ns.inum == {namespace} && '
              f'{address_filter(server[0], "skc_rcv_saddr")} && {address_filter(client[0], "skc_daddr")}')
+    # Explicitly request the complete inode type from BTF and use integer null
+    # checks for bpftrace versions that reject pointers as logical operands.
+    socket_inode = '''$socket = $sk->sk_socket;
+$inode = (struct inode *)0;
+if ((uint64)$socket != 0) {
+  $file = $socket->file;
+  if ((uint64)$file != 0) {
+    $inode = (struct inode *)$file->f_inode;
+  }
+}'''
     return f'''
 kfunc:tcp_sendmsg_locked {{
   $sk = args.sk;
@@ -85,17 +96,21 @@ kretfunc:tcp_sendmsg_locked /@sequence[tid]/ {{
   if ({match}) {{
     $start = @sequence[tid] - 1;
     delete(@sequence[tid]);
-    if (retval > 0 && $sk->sk_socket && $sk->sk_socket->file) {{
-      printf("TX %llu %u %llu %u %u %llu %llu\\n", $sk->sk_socket->file->f_inode->i_ino, pid,
-        ((struct task_struct *)curtask)->group_leader->start_boottime,
-        (uint32)$start, ((struct tcp_sock *)$sk)->write_seq,
-        (uint64)retval, nsecs(monotonic));
+    if (retval > 0) {{
+{indent(socket_inode, '      ')}
+      if ((uint64)$inode != 0) {{
+        printf("TX %llu %u %llu %u %u %llu %llu\\n", $inode->i_ino, pid,
+          ((struct task_struct *)curtask)->group_leader->start_boottime,
+          (uint32)$start, ((struct tcp_sock *)$sk)->write_seq,
+          (uint64)retval, nsecs(monotonic));
+      }}
     }}
   }}
 }}
 kretfunc:tcp_recvmsg /pid == {client_pid} && retval > 0/ {{
   $sk = args.sk;
-  if ($sk->sk_socket && $sk->sk_socket->file && $sk->sk_socket->file->f_inode->i_ino == {client_inode}) {{
+{indent(socket_inode, '  ')}
+  if ((uint64)$inode != 0 && $inode->i_ino == {client_inode}) {{
     printf("RX %u %llu %llu\\n", ((struct tcp_sock *)$sk)->copied_seq, (uint64)retval, nsecs(monotonic));
   }}
 }}
