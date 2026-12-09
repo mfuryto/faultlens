@@ -282,7 +282,8 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
         argv = ['tui']
     parser = SafeArgumentParser(prog="faultlens", description="Local read-only Linux diagnostics. With no arguments, open the terminal workspace; use explicit commands for scripts.")
     parser.add_argument("--version", action="version", version="Faultlens " + __version__)
-    parser.add_argument("command", nargs="?", choices=("status", "check", "history", "diagnose", "incidents", "network", "security", "tui", "health", "investigate", "service", "ssh", "firewall", "ports"), default="status")
+    parser.add_argument("command", nargs="?", choices=("status", "check", "history", "diagnose", "incidents", "network", "security", "tui", "health", "investigate", "service", "ssh", "firewall", "ports", "verify-http-trace"), default="status",
+                        help="Use verify-http-trace to run both local kernel-trace integration cases.")
     parser.add_argument("--window",choices=("boot","hour","day","period"),help="SSH/firewall log window: boot/hour/day/period; firewall defaults to day, ssh to boot.")
     parser.add_argument('--unit',type=service_unit,help='One literal system .service name to investigate with service; system logs for the current boot or a selected period.')
     parser.add_argument("--details", action="store_true", help="Show technical measurements, references and source limitations.")
@@ -319,6 +320,14 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
     parser.add_argument('--save-summary', metavar='FILE',
                         help='Save the Investigate summary locally to a new file without raw records.')
     args = parser.parse_args(argv)
+    if args.command == 'verify-http-trace':
+        if argv != ['verify-http-trace']:
+            parser.error('verify-http-trace takes no options.')
+        if (platform or sys.platform) != 'linux':
+            print('Faultlens supports Linux only.', file=stderr)
+            return 1
+        from .http_trace_verification import run
+        return run(stdout)
     if args.save_summary and args.command != 'investigate':
         parser.error('--save-summary requires investigate.')
     if args.simulate is not None and args.command != 'ports':

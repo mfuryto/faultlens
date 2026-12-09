@@ -29,7 +29,7 @@ def natural(value):
     return int(value)
 
 
-def parse_stat(text,pid,page_size):
+def stat_fields(text, pid):
     prefix=str(pid)+' ('
     end=text.rfind(') ')
     if not text.startswith(prefix) or end<len(prefix) or len(text.encode('utf-8'))>4096:
@@ -37,6 +37,19 @@ def parse_stat(text,pid,page_size):
     name=text[len(prefix):end];fields=text[end+2:].split()
     if not name or len(name)>256 or not 22<=len(fields)<=128 or re.fullmatch('[A-Za-z]',fields[0]) is None:
         raise ValueError('Unsupported process stat fields')
+    return name, fields
+
+
+def process_relationship(text, pid):
+    _, fields = stat_fields(text, pid)
+    parent = natural(fields[1])
+    if parent >= 2**31:
+        raise ValueError('Unsupported parent PID')
+    return parent, natural(fields[19])
+
+
+def parse_stat(text,pid,page_size):
+    name, fields = stat_fields(text, pid)
     cpu=natural(fields[11])+natural(fields[12]);rss=natural(fields[21])*page_size
     if cpu>2**64-1 or rss>2**64-1:raise ValueError('Process capacity range')
     return {'pid':pid,'name':name,'process_state':fields[0],'cpu_ticks':cpu,

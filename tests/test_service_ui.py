@@ -40,6 +40,7 @@ class ServiceWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             screen=await self.open_service(app,pilot)
             await self.ready(pilot,lambda:screen.report is not None)
             self.assertEqual(['apparmor.service'],calls)
+            self.assertFalse(list(screen.query('#service-http-check')))
             self.assertIn('could not open',str(screen.query_one('#service-explanation',Static).render()))
             self.assertIn('line 17',str(screen.query_one('#service-explanation',Static).render()))
             await pilot.press('enter');self.assertIsInstance(app.screen,SourceDialog)
@@ -53,6 +54,53 @@ class ServiceWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             await pilot.resize_terminal(45,12);await pilot.pause(0.01)
             self.assertTrue(screen.query_one('#service-logs',Button).is_mounted)
             await pilot.press('escape','escape');self.assertEqual(1,len(app.screen_stack))
+
+    async def test_check_after_fix_offers_local_http_when_replies_are_missing(self):
+        from unittest.mock import AsyncMock, patch
+        from faultlens.textual_app import LocalHttpDialog
+        from faultlens.workspace import Entry
+        from tests.test_application_health import ApplicationRunner, NEW, US, normalized
+        from tests.test_service_resources import UNIT
+
+        runner = ApplicationRunner(signals=[(150, {})])
+        start = next(row for row in runner.rows if row.get('INVOCATION_ID') == NEW)
+        response = next(row for row in runner.rows if row.get('HTTP_ROLE') == 'server')
+        period = dict(since_us=runner.anchor * US, until_us=runner.until * US)
+        entry = Entry((UNIT,), {'unit': UNIT}, navigation={
+            'period': period, 'verification': {'component': UNIT, 'boot_id': start['_BOOT_ID'],
+                                               'realtime_us': (runner.anchor - 15) * US}})
+
+        with_response = False
+
+        async def collector(unit, **scope):
+            report = service_report(unit)
+            report['journal_scope'].update(scope)
+            report['journal_records'] = [normalized(start)]
+            if with_response:
+                report['journal_records'].append(normalized(response))
+            return report
+
+        app = self.app(collector)
+        with patch('faultlens.local_http.check', new_callable=AsyncMock) as check:
+            async with app.run_test(size=(105, 32)) as pilot:
+                screen = ServiceDialog(entry, None)
+                await app.push_screen(screen)
+                await self.ready(pilot, lambda: screen.report is not None)
+                button = screen.query_one('#service-http-check', Button)
+                self.assertFalse(button.disabled)
+                await pilot.pause()
+                self.assertIs(app.screen, screen)
+                self.assertTrue(await pilot.click('#service-http-check'))
+                self.assertIsInstance(app.screen, LocalHttpDialog)
+                self.assertEqual({'unit': UNIT, 'invocation_id': NEW, 'boot_id': start['_BOOT_ID']}, app.screen.target)
+                await pilot.press('escape')
+                check.assert_not_awaited()
+
+                with_response = True
+                await pilot.press('r')
+                self.assertTrue(button.disabled)
+                self.assertIn('HTTP 200', str(screen.query_one('#service-explanation', Static).render()))
+                check.assert_not_awaited()
 
     async def test_service_dialog_uses_selected_investigate_period_on_open_and_refresh(self):
         calls=[]

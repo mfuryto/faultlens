@@ -32,6 +32,7 @@ SHUTDOWN_REQUEST = '98268866d1d54a499c4e98921d93bc40'
 JOURNAL_DROPPED = 'a596d6fe7bfa4994828e72309e95d61e'
 JOURNAL_MISSED = 'e9bf28e6e834481bb6f48f548ad13606'
 
+APPLICATION_FIELDS = ('HTTP_ROLE', 'HTTP_REQUEST_METHOD', 'HTTP_RESPONSE_STATUS_CODE', 'HTTP_ROUTE')
 SYSTEMD_UNIT_FIELDS = ('_SYSTEMD_UNIT', 'UNIT', 'OBJECT_SYSTEMD_UNIT', 'COREDUMP_UNIT')
 SYSTEMD_INVOCATION_FIELDS = ('_SYSTEMD_INVOCATION_ID', 'INVOCATION_ID', 'OBJECT_SYSTEMD_INVOCATION_ID')
 SYSTEMD_FIELDS = (*SYSTEMD_UNIT_FIELDS, *SYSTEMD_INVOCATION_FIELDS, 'JOB_RESULT', 'JOB_ID', 'JOB_TYPE',
@@ -130,6 +131,9 @@ class Entry:
     reported_errno: int | None = None
     container_fields: tuple[tuple[str, str], ...] = ()
     runtime_executable: str | None = None
+    hostname: str | None = None
+    systemd_cgroup: str | None = None
+    http_response: dict | None = None
 
     def reference(self) -> dict:
         return {'source': 'systemd-journal', 'boot_id': self.boot_id,
@@ -156,6 +160,12 @@ def evidence_record(entry):
         record['metadata']['runtime_executable'] = entry.runtime_executable
     if entry.container_fields:
         record['container_fields'] = dict(entry.container_fields)
+    if entry.hostname:
+        record['reported_hostname'] = entry.hostname
+    if entry.systemd_cgroup:
+        record['systemd_cgroup'] = entry.systemd_cgroup
+    if entry.http_response:
+        record['http_response'] = dict(entry.http_response)
     return record
 
 
@@ -225,6 +235,9 @@ def entries(text: str, boot_id: str, *, validator=None) -> tuple[list[Entry], bo
         raise ValueError('Invalid entry validator')
     if not BOOT_ID.fullmatch(boot_id) or len(text.encode('utf-8')) > MAX_BYTES:
         raise ValueError('Invalid journal scope or size')
+    from .application_health import structured_response
+    from .recorded_cgroups import cgroup_path
+
     result, seen = [], set()
     unsupported = 0
     for line in text.splitlines():
@@ -270,10 +283,15 @@ def entries(text: str, boot_id: str, *, validator=None) -> tuple[list[Entry], bo
         executable = item.get('_EXE')
         if executable not in (*CRON_EXECUTABLES, *NETWORKD_EXECUTABLES):
             executable = None
+        hostname = item.get('_HOSTNAME')
+        if not isinstance(hostname, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,252}', hostname):
+            hostname = None
+        group = item.get('_SYSTEMD_CGROUP')
         entry = Entry(boot_id, realtime, monotonic, cursor, item.get('_TRANSPORT', ''),
                       item.get('_PID', ''), item.get('_COMM', ''), item.get('MESSAGE_ID', ''), message,
                       item.get('PRIORITY', ''), item.get('_UID', ''), item.get('MESSAGE'),
-                      unit_metadata, rejected_unit_metadata, device, reported_errno, container_metadata(item), executable)
+                      unit_metadata, rejected_unit_metadata, device, reported_errno, container_metadata(item), executable,
+                      hostname, group if cgroup_path(group) else None, structured_response(item))
         if validator is not None and not validator(entry):
             raise ValueError('Unexpected journal candidate')
         result.append(entry)

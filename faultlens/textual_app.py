@@ -119,6 +119,10 @@ class DetailDialog(ModalScreen):
             with ActionBar(classes='buttons'):
                 yield Button('Original',id='original')
                 if self.entry.kind in {'finding','root_cause_hypothesis','system_change_record'}: yield Button('Records',id='references')
+                if (self.entry.navigation or {}).get('baseline_records'):
+                    yield Button('Records', id='baseline-records')
+                if 'local_http_check' in (self.entry.navigation or {}):
+                    yield Button('Local HTTP check', id='local-http-check')
                 case = (self.entry.navigation or {}).get('case', {})
                 if (case.get('component') or '').endswith('.service'):
                     yield Button('Check after fix', id='check-after-fix')
@@ -164,6 +168,10 @@ class DetailDialog(ModalScreen):
     def on_button_pressed(self,event):
         event.stop()
         if event.button.id=='pin-evidence':self.action_evidence()
+        elif event.button.id == 'baseline-records':
+            self.app.push_screen(RecordsDialog(self.data, records=self.entry.navigation['baseline_records']))
+        elif event.button.id == 'local-http-check':
+            self.app.push_screen(LocalHttpDialog(self.entry.navigation['local_http_check']))
         elif event.button.id in {'port-policy','port-addresses','port-routes','port-targets'}:
             from .port_presentation import view
             kind='ports_listeners' if event.button.id=='port-targets' else 'ports_'+event.button.id.removeprefix('port-')
@@ -276,6 +284,8 @@ class ServiceDialog(ModalScreen):
         super().__init__(); self.entry=entry; self.data=data
         self.report=None; self.collection_task=None
         self.period={}
+        self.verification = (entry.navigation or {}).get('verification')
+        self.http_target = {'unit': entry.original['unit']}
         self.scope_error=False
 
     def compose(self):
@@ -289,10 +299,13 @@ class ServiceDialog(ModalScreen):
                 yield Button('Logs',id='service-logs',disabled=True)
                 yield Button('Original fields',id='service-original',disabled=True)
                 yield Button('Back',id='service-back')
-            with ActionBar(classes='buttons'):yield Button('Evidence',id='service-evidence',disabled=True)
+            with ActionBar(classes='buttons'):
+                yield Button('Evidence',id='service-evidence',disabled=True)
+                if self.verification:
+                    yield Button('Local HTTP check', id='service-http-check', disabled=True)
 
     def on_mount(self):
-        if (self.entry.navigation or {}).get('verification'):
+        if self.verification:
             self.period = dict(self.entry.navigation['period'])
             self.action_retry()
             return
@@ -322,6 +335,9 @@ class ServiceDialog(ModalScreen):
 
     def action_retry(self):
         if self.collection_task is not None: return
+        if self.verification:
+            self.http_target = {'unit': self.entry.original['unit']}
+            self.query_one('#service-http-check', Button).disabled = not self.scope_error
         if self.scope_error:
             self.query_one('#service-explanation',Static).update(
                 'Selected boot is unresolved. Collect the Investigate inquiry first. No wider journal query was run.')
@@ -336,10 +352,12 @@ class ServiceDialog(ModalScreen):
             from .service import view
             value=await self.app.service_collector(self.entry.original['unit'],**self.period)
             content = view(value)
-            if baseline := (self.entry.navigation or {}).get('verification'):
+            if self.verification:
                 from .service_diagnostics import after_fix
-                value['verification'] = after_fix(value, baseline)
+                value['verification'] = after_fix(value, self.verification)
+                self.http_target = value['verification'].pop('probe_target', self.http_target)
                 content = {**value['verification'], **content}
+                self.query_one('#service-http-check', Button).disabled = 'Observed HTTP responses (UTC)' in value['verification']
             explanation=Text(detail_text(content))
             self.query_one('#service-explanation',Static).update(explanation)
             self.report=value
@@ -352,6 +370,8 @@ class ServiceDialog(ModalScreen):
         except Exception as error:
             message=ui_collection.failure_message('Service '+self.entry.original['unit'],error)
             self.query_one('#service-explanation',Static).update(message+' Esc returns.')
+            if self.verification:
+                self.query_one('#service-http-check', Button).disabled = False
         finally: self.collection_task=None
 
     async def on_unmount(self):
@@ -372,6 +392,7 @@ class ServiceDialog(ModalScreen):
         elif event.button.id=='service-logs' and self.report is not None:
             self.app.push_screen(RecordsDialog(self.report,records=self.report['journal_records']))
         elif event.button.id=='service-original': self.action_original()
+        elif event.button.id == 'service-http-check': self.app.push_screen(LocalHttpDialog(self.http_target))
         elif event.button.id=='service-evidence' and self.report is not None:
             from .service import view
             entry=Entry((self.report['unit']+' — retained service messages',),self.report,
@@ -604,6 +625,9 @@ class SourceDialog(ModalScreen):
             yield Static(literal(self.heading),classes='dialog-title')
             state=self.entry.original.get('state','retained') if isinstance(self.entry.original,dict) else 'retained report group'
             hint='Source state: '+str(state)+' | Bounded evidence; no complete-health verdict'
+            if self.entry.kind == 'historical_baseline':
+                summary = self.entry.original.get('outcome', self.entry.cells[2])
+                hint = summary + ' | First check: ' + self.entry.original['next_check']
             if self.entry.kind=='atop' and self.entry.original.get('recordings'):
                 labels={'recording_missing':'recording missing','atop_tool_missing':'Atop unavailable',
                         'recording_permission_denied':'access denied','no_samples_in_window':'no samples',
@@ -628,13 +652,14 @@ class SourceDialog(ModalScreen):
         self.query_one(DataTable).focus()
 
     def on_resize(self,event):
-        if self.is_mounted and self.entry.kind in {'port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','observations','interfaces','failed_services','scope_details','login_sessions','service_messages','processes','filesystems'}:
+        if self.is_mounted and self.entry.kind in {'historical_baseline','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','observations','interfaces','failed_services','scope_details','login_sessions','service_messages','processes','filesystems'}:
             self.call_after_refresh(self.rebuild_table)
 
     def rebuild_table(self):
         table=self.query_one(DataTable); selected=table.cursor_row; table.clear(columns=True)
-        if self.entry.kind in {'port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','observations','interfaces','failed_services','scope_details','login_sessions','service_messages','processes','filesystems'}:
-            weights=([.20,.13,.30,.37] if self.entry.kind=='login_sessions' else
+        if self.entry.kind in {'historical_baseline','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','observations','interfaces','failed_services','scope_details','login_sessions','service_messages','processes','filesystems'}:
+            weights=([.38,.34,.28] if self.entry.kind=='historical_baseline' else
+                    [.20,.13,.30,.37] if self.entry.kind=='login_sessions' else
                     [.20,.12,.20,.48] if self.entry.kind in {'firewall_sources','ports_sources'} else
                     [0.40,0.12,0.48] if len(self.columns)==3 else [0.28,0.26,0.14,0.32])
             usable=max(12,self.app.size.width-8-2*len(self.columns))
@@ -673,10 +698,10 @@ class SourceDialog(ModalScreen):
     def action_summary(self):
         from .workspace import Entry
         from .socket_presentation import snapshot_view
-        from .recording_presentation import recording_view
+        from .recording_presentation import baseline_detail, recording_view
         from .crash_presentation import source_view
         source=self.entry.original
-        explain={'sockets':snapshot_view,'atop':recording_view,'pstore':source_view,'pstore_archive':source_view}
+        explain={'sockets':snapshot_view,'atop':recording_view,'historical_baseline':baseline_detail,'pstore':source_view,'pstore_archive':source_view}
         if (self.entry.navigation or {}).get('network_context_source'):detail=self.entry.detail
         elif self.entry.kind in {'port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','observations','interfaces','failed_services','scope_details','login_sessions','service_messages','processes','filesystems'}: detail=self.entry.detail or {'What it means':'Retained source rows only; open an individual row for context.'}
         elif self.entry.kind in explain: detail=explain[self.entry.kind](source)
@@ -777,6 +802,82 @@ class ValueDialog(ModalScreen):
         self.dismiss()
 
 
+class LocalHttpDialog(ModalScreen):
+    """Run a single local request only after the operator selects Run check."""
+
+    BINDINGS = [Binding('escape', 'dismiss', 'Close')]
+
+    def __init__(self, target):
+        super().__init__()
+        self.target = target
+        self.check_task = None
+
+    def compose(self):
+        from .local_http import MAX_ENDPOINT_LENGTH
+
+        with Vertical(classes='edit-dialog'):
+            yield Static('Local HTTP check', classes='dialog-title', markup=False)
+            yield Static('One GET to the endpoint you enter. This checks the current response.', markup=False)
+            if self.target.get('unit'):
+                yield Static(f"Selected service: {self.target['unit']}", markup=False)
+            yield Input(id='http-endpoint', placeholder='http://localhost:8080/health', max_length=MAX_ENDPOINT_LENGTH)
+            with VerticalScroll(id='http-result-scroll'):
+                yield Static('', id='http-result', markup=False)
+            with ActionBar(classes='buttons'):
+                yield Button('Run check', id='run-http-check', variant='primary')
+                yield Button('Trace check', id='run-http-trace')
+                yield Button('Close', id='close-http-check')
+
+    def on_mount(self):
+        self.query_one('#http-endpoint', Input).focus()
+
+    def on_input_submitted(self, event):
+        event.stop()
+        self.query_one('#run-http-check', Button).focus()
+
+    def on_button_pressed(self, event):
+        event.stop()
+        if event.button.id == 'close-http-check':
+            self.dismiss()
+        elif event.button.id in {'run-http-check', 'run-http-trace'} and self.check_task is None:
+            self.run_check(kernel_trace=event.button.id == 'run-http-trace')
+
+    def run_check(self, *, kernel_trace=False):
+        from .local_http import parse_endpoint
+
+        field = self.query_one('#http-endpoint', Input)
+        result = self.query_one('#http-result', Static)
+        try:
+            endpoint = parse_endpoint(field.value)
+        except ValueError as error:
+            result.update(literal(str(error)))
+            field.focus()
+            return
+        field.disabled = True
+        self.query_one('#run-http-check', Button).disabled = True
+        self.query_one('#run-http-trace', Button).disabled = True
+        result.update('Checking the local endpoint with kernel tracing…' if kernel_trace else 'Checking the local endpoint…')
+        self.check_task = asyncio.create_task(self.collect(endpoint.url, kernel_trace))
+
+    async def collect(self, url, kernel_trace):
+        from .local_http import check, detail
+
+        try:
+            result = await check(url, kernel_trace=True) if kernel_trace else await check(url)
+            self.query_one('#http-result', Static).update(Text(detail_text(detail(result, self.target))))
+            self.query_one('#http-endpoint', Input).disabled = False
+            self.query_one('#run-http-check', Button).disabled = False
+            self.query_one('#run-http-trace', Button).disabled = False
+        finally:
+            self.check_task = None
+
+    async def on_unmount(self):
+        if self.check_task is not None:
+            task = self.check_task
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 class FaultlensApp(App):
     TITLE='Faultlens'
     SUB_TITLE='Local diagnostics | Read-only'
@@ -804,6 +905,7 @@ class FaultlensApp(App):
     ActionBar.buttons { grid-columns: 1fr; grid-rows: 1; grid-gutter: 0 1; }
     ActionBar.buttons Button { width: 100%; min-width: 0; margin: 0; }
     #raw-scalar { height: 1fr; }
+    #http-result-scroll { height: auto; max-height: 9; }
     '''
     BINDINGS=[Binding('q','quit','Quit'),Binding('r','refresh','Refresh'),Binding('enter','open','Open'),
               Binding('e','original','Original'),Binding('v','evidence','Evidence'),Binding('/','search','Search'),Binding('n','next_match','Next match'),
@@ -1220,7 +1322,7 @@ class FaultlensApp(App):
         elif entry.kind=='journal_record': self.push_screen(RecordsDialog(data,record=entry.original))
         elif entry.kind=='service': self.push_screen(ServiceDialog(entry,data))
         elif entry.kind=='raw': self.push_screen(RawDialog(entry.original))
-        elif entry.kind in {'system_changes','root_cause_overview','investigation_details','ports_rule_order','firewall_firewalld','firewall_firewalld_policies','firewall_firewalld_rich','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','retained_report','service_messages','finding_group','sockets','atop','pstore','pstore_archive','ssh_analysis','firewall_analysis','event_search','analysis','timeline','observations','interfaces','failed_services','scope_details','login_sessions','processes','filesystems'}:
+        elif entry.kind in {'system_changes','root_cause_overview','investigation_details','historical_baseline','ports_rule_order','firewall_firewalld','firewall_firewalld_policies','firewall_firewalld_rich','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','retained_report','service_messages','finding_group','sockets','atop','pstore','pstore_archive','ssh_analysis','firewall_analysis','event_search','analysis','timeline','observations','interfaces','failed_services','scope_details','login_sessions','processes','filesystems'}:
             self.push_screen(SourceDialog(entry,data))
         else: self.push_screen(DetailDialog(entry,data))
 

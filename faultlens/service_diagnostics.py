@@ -117,7 +117,7 @@ def followup_window(record):
 def after_fix(report, baseline):
     """Compare a retained service incident with an explicitly chosen later observation."""
     from .investigation import utc
-    from .journal import SERVICE_LIFECYCLE
+    from .service_resources import manager_event, successful_start
 
     unit = baseline['component']
     scope = report['journal_scope']
@@ -132,22 +132,14 @@ def after_fix(report, baseline):
         return {**result, 'Later journal evidence': 'Unverified. Select a later explicit period for the same service.'}
     result['Later period (UTC)'] = f'{utc(since)} through {utc(until)}'
     log = report['journal']
-    events = []
-    for record in report['journal_records']:
-        metadata = record['metadata']
-        if ((metadata['pid'], metadata['uid'], metadata['comm']) != ('1', '0', 'systemd')
-                or record.get('unit_metadata', {}).get('UNIT') != unit):
-            continue
-        kind = SERVICE_LIFECYCLE.get(metadata['message_id'])
-        if kind == 'started' and ('JOB_RESULT' in record.get('rejected_unit_metadata', ())
-                                  or record['unit_metadata'].get('JOB_RESULT', 'done') != 'done'):
-            continue
-        if kind in ('started', 'failed'):
-            events.append((record['reference'], kind))
+    retained = report['journal_records']
+    events = [(record, kind) for record in retained if (kind := manager_event(unit, record))]
+    starts = [record for record, kind in events if successful_start(kind, record)]
     failures = sum(kind == 'failed' for _, kind in events)
+    complete = log['state'] == 'available' and not log['record_limit_reached'] and not log['unsupported_messages']
     if failures:
         assessment = f'The manager reported {failures} failure event(s) for this service in the later period.'
-    elif log['state'] != 'available' or log['record_limit_reached'] or log['unsupported_messages']:
+    elif not complete:
         assessment = 'Coverage is incomplete. Recurrence remains unverified.'
     elif not report['journal_records']:
         assessment = 'No retained service records in the later period. Recurrence remains unverified.'
@@ -155,5 +147,22 @@ def after_fix(report, baseline):
         assessment = 'No matching manager failure was retained in this period. Journal completeness remains unverified.'
     result['Later journal evidence'] = assessment
     result['Start outcome'] = ('The manager reported a successful start in the later period.'
-                               if any(kind == 'started' for _, kind in events) else 'No successful start report retained.')
+                               if starts else 'No successful start report retained.')
+    boots = {row['reference']['boot_id'] for row in retained}
+    if starts and len(boots) == 1:
+        from .application_health import assess_application
+        from .recording_presentation import application_detail
+        from .restart_recovery import journal_followup, receipt
+
+        start = max(starts, key=receipt)
+        later = [record for record, _ in events if receipt(record) > receipt(start)]
+        boundary = min(later, key=receipt, default=None)
+        followup = journal_followup(unit, start, boundary, retained, complete, until)
+        check = assess_application(unit, start, boundary, retained, complete, until, followup=followup)
+        info = application_detail(check)
+        result['Functional verification'] = check['label'] + ' | ' + check['reason']
+        if 'Observed HTTP responses (UTC)' in info:
+            result['Observed HTTP responses (UTC)'] = info['Observed HTTP responses (UTC)']
+        else:
+            result['probe_target'] = check['probe_target']
     return result

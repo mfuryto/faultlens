@@ -84,10 +84,11 @@ class CollectorTests(unittest.TestCase):
     def test_dependencies_describe_implemented_features_only(self):
         with patch.object(self.runner, 'available', return_value=False):
             items = {i.key: i for i in check(self.sources, self.runner) if i.key.startswith('dependency.')}
-        self.assertEqual({'dependency.' + name for name in ('free', 'df', 'systemctl', 'journalctl', 'systemd-analyze', 'atop', 'ss', 'who', 'loginctl', 'ip', 'bridge', 'busctl', 'git', 'docker', 'nft', 'iptables-save', 'ip6tables-save', 'iptables', 'ip6tables', 'ufw', 'fail2ban-client')}, set(items))
+        self.assertEqual({'dependency.' + name for name in ('free', 'df', 'systemctl', 'journalctl', 'systemd-analyze', 'atop', 'ss', 'who', 'loginctl', 'ip', 'bridge', 'busctl', 'git', 'docker', 'nft', 'iptables-save', 'ip6tables-save', 'iptables', 'ip6tables', 'ufw', 'fail2ban-client', 'bpftrace', 'systemd-run')}, set(items))
         self.assertIn('Optional:', items['dependency.atop'].explanation)
         self.assertIn('Optional:', items['dependency.git'].explanation)
         self.assertIn('Optional:', items['dependency.docker'].explanation)
+        self.assertIn('Optional:', items['dependency.bpftrace'].explanation)
         self.assertIn('Feature dependency:', items['dependency.journalctl'].explanation)
         self.assertTrue(all(i.state == 'unavailable' for i in items.values()))
 
@@ -198,6 +199,12 @@ class SourceBoundaryTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_verify_http_trace_dispatches_the_bundled_cases_explicitly(self):
+        out = io.StringIO()
+        with patch('faultlens.http_trace_verification.run', return_value=0) as verify:
+            self.assertEqual(0, main(['verify-http-trace'], stdout=out, platform='linux'))
+        verify.assert_called_once_with(out)
+
     def test_json_contract_and_no_runtime_network_or_file_writes(self):
         out = io.StringIO()
         with patch('socket.socket', side_effect=AssertionError('network forbidden')), patch('builtins.open', side_effect=AssertionError('disk writes forbidden')):

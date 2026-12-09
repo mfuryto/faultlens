@@ -29,29 +29,147 @@ def utc_time(value):
     except (ValueError,OverflowError,OSError): return str(value)+' Unix seconds'
 
 
-def cpu_comparison(source):
-    """Compare the latest correlated sample with six contiguous preceding intervals."""
-    from statistics import median
+def baseline_view(source):
+    from .recorded_baselines import evaluate
 
-    samples = source.get('samples', [])
-    if not source.get('correlations'):
-        return 'No retained incident interval to compare.'
-    index = max(item['sample_index'] for item in source['correlations'])
-    if index < 6 or index >= len(samples):
-        return 'Fewer than six preceding recorded intervals are available.'
-    target = samples[index]
-    span = samples[index - 6:index + 1]
-    interval = target['interval_s']
-    host = target.get('recorded_hostname')
-    if (not host or any(row['interval_s'] != interval or row.get('recorded_hostname') != host
-                        or row['since_boot'] or row.get('cpu_execution_percent') is None for row in span)
-            or any(new['timestamp_s'] - old['timestamp_s'] != interval for old, new in zip(span, span[1:]))):
-        return 'The preceding intervals contain a gap, reset, or a change in interval or recorded host.'
-    previous = median(row['cpu_execution_percent'] for row in span[:-1])
-    current = target['cpu_execution_percent']
-    return (f'CPU execution was {current:g}% in the latest overlapping interval. '
-            f'The median of the six preceding recorded intervals was {previous:g}%. '
-            'This describes the recording. Workload comparability and the incident cause remain unverified.')
+    baseline = source.get('baseline')
+    if baseline is None:
+        baseline = evaluate(source)
+    return baseline, *baseline_labels(baseline)
+
+
+def baseline_labels(baseline):
+    deviations = baseline.get('deviations', [])
+    if deviations:
+        first = deviations[0]
+        observed = first['label'] + ' ' + baseline_values(first, compact=True)
+        status = first['confidence']
+    elif baseline['state'] == 'no_deviations':
+        observed = 'No clear deviation'
+        status = 'Limited' if baseline['limited'] else 'Well supported'
+    else:
+        observed = 'Insufficient comparable history'
+        status = 'Unverified'
+    return observed, status
+
+
+def baseline_values(row, *, compact=False):
+    unit = row['unit']
+    if 'window_us' in row or 'details' in row:
+        return f"{row['current']:g} vs {row['median']:g} {unit}"
+    suffix = unit if compact and unit == '%' else ' ' + unit
+    return f"{row['current']:g}{suffix} vs {row['median']:g}{suffix}"
+
+
+def investigation_baselines(child):
+    if service := child.get('service_baseline'):
+        yield 'Service baseline', service
+    if resources := child.get('service_resources'):
+        yield 'Service resources', resources
+    recording = child.get('atop', {})
+    for key, title in (('process_baseline', 'Process baseline'), ('multi_day_baseline', 'Multi-day baseline')):
+        if baseline := recording.get(key):
+            yield title, baseline
+    if recording.get('samples'):
+        baseline, _, _ = baseline_view(recording)
+        yield 'Historical baseline', baseline
+
+
+def invocation_window(row):
+    from .investigation import utc
+
+    return utc(row['start_us']) + ' to ' + utc(row['end_us'])
+
+
+def invocation_values(row):
+    from .service_resources import DIRECT_METRICS
+
+    return [f"{label}: {row['values'][field]:g} {unit}" for field, label, unit, *_ in DIRECT_METRICS
+            if field in row['values']]
+
+
+def application_detail(check):
+    from .investigation import utc
+
+    detail = {'Application response': check['label'], 'Evidence': check['reason'], 'Limits': check['limit']}
+    if check['coverage']:
+        detail['Journal coverage'] = check['coverage']
+    if check['signals']:
+        detail['Observed HTTP responses (UTC)'] = [
+            f"{utc(row['realtime_us'])} | {row['kind']} | HTTP {row['status']} | {row['source']}"
+            for row in check['signals']]
+    return detail
+
+
+def recovery_detail(assessment):
+    from .investigation import utc
+
+    detail = {'Outcome': assessment['outcome'], 'Resource assessment': assessment['reason'],
+              'Service journal': assessment['journal']['label'] + ' | ' + assessment['journal']['reason'],
+            'Journal follow-up through (UTC)': utc(assessment['followup_until_us']),
+            'Last usable resource measurement (UTC)': utc(assessment['last_resource_measurement_us']),
+              'First check': assessment['next_check'], 'Limits': assessment['limit']}
+    if check := assessment.get('application'):
+        detail['Application response'] = check['label'] + ' | ' + check['reason']
+    return detail
+
+
+def recovery_trend_detail(trend):
+    from .investigation import utc
+
+    detail = {'Assessment': trend['status'], 'Evidence': trend['reason'], 'Reference': trend['reference'],
+              'Before median': f"{trend['before_median']:g} {trend['unit']}", 'First check': trend['next_check']}
+    if 'typical' in trend:
+        detail['Typical value'] = f"{trend['typical']:g} {trend['unit']}"
+        detail['Deviation threshold'] = f"{trend['band']:g} {trend['unit']}"
+    if trend['dates']:
+        detail['Reference dates'] = ', '.join(trend['dates'])
+    for key, label in (('first_normal_us', 'First normalization observed (UTC)'),
+                       ('first_return_us', 'First return observed (UTC)'), ('first_new_us', 'New deviation observed (UTC)')):
+        if trend.get(key) is not None:
+            detail[label] = utc(trend[key])
+    if observations := trend['observations']:
+        recent = observations[-12:]
+        detail['After restart (UTC)'] = [
+            utc(point['end_us']) + ' | ' + point['status'] +
+            (f" | {point['value']:g} {trend['unit']}" if point['value'] is not None else '')
+            for point in recent]
+        if len(recent) < len(observations):
+            detail['Display coverage'] = f'{len(recent)} most recent of {len(observations)} intervals. Original contains all readings.'
+    return detail
+
+
+def baseline_detail(baseline):
+    detail = {'Coverage': baseline['reason'], 'First check': baseline['next_check'],
+              'Limits': baseline.get('limit', 'The retained intervals cannot establish a historical comparison.')}
+    if 'resource_trends' in baseline:
+        return recovery_detail(baseline)
+    if assessment := baseline.get('recovery_assessment'):
+        detail['Recovery after restart'] = assessment['outcome']
+    if 'invocation_intervals' in baseline:
+        from .investigation import utc
+
+        detail.update({'Restart report (UTC)': utc(baseline['restart_us']),
+                       'Before invocation': baseline['before_invocation'] or 'Unverified',
+                       'After invocation': baseline['after_invocation'] or 'Unverified'})
+    if baseline.get('associations'):
+        detail['Service coverage'] = [
+            ' | '.join(filter(None, (row['unit'], row['status'], row['invocation_id'],
+                                       row['details'].get('Cgroup comparison coverage'), row['details'].get('Reference match'),
+                                       row['coverage'], row['reason'])))
+            for row in baseline['associations']]
+    if baseline.get('coverage_notes'):
+        detail['Service coverage'] = baseline['coverage_notes']
+    if baseline.get('day_coverage'):
+        detail['Earlier dates'] = [
+            day['date'] + ' | ' + day['state']
+            + (f" ({day['failed_recording_date']})" if day.get('failed_recording_date', day['date']) != day['date'] else '')
+            + (f" | {day['process_match_percent']}% process-activity match" if day['state'] == 'Matched' else '')
+            for day in baseline['day_coverage']]
+    if baseline.get('deviations_capped'):
+        detail['Display limit'] = 'More than eight deviations were found. The highest priorities are shown.'
+    return detail
+
 
 def recording_view(source):
     state=source['state']
@@ -85,7 +203,12 @@ def recording_view(source):
         meaning.append('Requested recording filename date: '+source['recording_date']+'. This selects a recording, not a verified event date or boot identity.')
     if 'window_start_s' in source and 'window_end_s' in source:
         meaning.append('Requested replay window (UTC): '+utc_time(source['window_start_s'])+' to '+utc_time(source['window_end_s'])+'. This is not an incident boundary.')
-    return {'Observed':observed,'CPU comparison':cpu_comparison(source),'What it means':meaning,'What you can do':[
+    baseline_summary = {}
+    if source.get('samples'):
+        baseline, comparison, confidence = baseline_view(source)
+        baseline_summary = {'Historical comparison': comparison+' · '+confidence,
+                            'First historical check': baseline['next_check']}
+    return {'Observed':observed, **baseline_summary, 'What it means':meaning,'What you can do':[
         'Review the requested recording date, window and coverage in technical details before relating samples to a symptom.',
         'Use existing recording and access settings. This view never installs a recorder or changes retention.'],
         'Evidence limits':list(LIMITS),'Technical details':source}

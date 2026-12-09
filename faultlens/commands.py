@@ -1,6 +1,7 @@
 """A fixed read-only command catalog with bounded output and execution time."""
 from dataclasses import dataclass
 from enum import Enum
+from ipaddress import ip_address
 import os
 import re
 from pathlib import Path
@@ -12,10 +13,10 @@ from datetime import datetime, timezone
 import subprocess
 import time
 
-from .journal import CONTAINER_FIELDS, MANAGER_RELOAD_MESSAGES, MAX_REALTIME_US, PODMAN_EXECUTABLES, SYSTEMD_EVENT_IDS, SHUTDOWN_REQUEST, SYSTEMD_FIELDS, UNIT_OOM_KILL, validate_window
+from .journal import APPLICATION_FIELDS, CONTAINER_FIELDS, MANAGER_RELOAD_MESSAGES, MAX_REALTIME_US, PODMAN_EXECUTABLES, SYSTEMD_EVENT_IDS, SHUTDOWN_REQUEST, SYSTEMD_FIELDS, UNIT_OOM_KILL, validate_window
 
 JOURNAL_OUTPUT_FIELDS = '--output-fields='+','.join((
-    'MESSAGE','MESSAGE_ID','ERRNO','_TRANSPORT','_PID','_COMM','_UID','PRIORITY','_BOOT_ID','_KERNEL_DEVICE',*SYSTEMD_FIELDS,*CONTAINER_FIELDS,
+    'MESSAGE','MESSAGE_ID','ERRNO','_TRANSPORT','_PID','_COMM','_UID','PRIORITY','_BOOT_ID','_KERNEL_DEVICE','_HOSTNAME','_SYSTEMD_CGROUP',*SYSTEMD_FIELDS,*CONTAINER_FIELDS,*APPLICATION_FIELDS,
 ))
 
 
@@ -120,7 +121,7 @@ EVENT_FILTERS = {
     'firewall_events': ('_TRANSPORT=kernel',),
 }
 TOOLS = ("free", "df", "systemctl", "journalctl", "systemd-analyze", "atop", "ss", "who", "loginctl", "ip", "bridge", "busctl", "git", "docker",
-         'nft','iptables-save','ip6tables-save','iptables','ip6tables','ufw','fail2ban-client')
+         'nft','iptables-save','ip6tables-save','iptables','ip6tables','ufw','fail2ban-client','bpftrace','systemd-run')
 TOOL_PURPOSES = {
     **{name:'Optional: inspect existing local firewall/Fail2ban state with firewall; no changes or probes.'
        for name in ('nft','iptables-save','ip6tables-save','iptables','ip6tables','ufw','fail2ban-client')},
@@ -132,6 +133,8 @@ TOOL_PURPOSES = {
     "loginctl": "Optional: inspect existing local logind sessions in System/status; never starts or controls sessions/services.",
     "who": "Optional: reported terminal login sessions in System/status; no DNS lookup or session control.",
     "ss": "Optional: numeric current TCP/UDP endpoints with --sockets, plus permitted reported owners with --network-context.",
+    "bpftrace": "Optional: explicitly requested local HTTP socket tracing with existing permissions.",
+    "systemd-run": "Optional: temporary loopback fixtures for explicit verify-http-trace.",
     "free": "Optional: memory comparison in scripts/validate_local.py; status reads procfs directly.",
     "df": "Optional: filesystem comparison in scripts/validate_local.py; status uses statvfs directly.",
     "systemctl": "Feature dependency: service observations in status/check; other observations remain available without it.",
@@ -145,6 +148,13 @@ ENVIRONMENT = {"PATH": "/usr/bin:/usr/sbin:/bin:/sbin", "LANG": "C", "LC_ALL": "
 SERVICE_PROPERTIES = ('Id', 'Description', 'LoadState', 'ActiveState', 'SubState',
                       'Result', 'ExecMainCode', 'ExecMainStatus', 'StateChangeTimestamp',
                       'InvocationID', 'FragmentPath')
+HTTP_SERVICE_PROPERTIES = ('Id', 'ActiveState', 'ControlGroup', 'MainPID', 'InvocationID',
+                           'InactiveExitTimestampMonotonic', 'ExecMainStartTimestampMonotonic')
+HTTP_WORKER_JOURNAL_ROWS = 32
+HTTP_PROBE_JOURNAL_ROWS = 8
+HTTP_PROBE_FIELD = 'FAULTLENS_HTTP_PROBE_ID'
+HTTP_WRITTEN_FIELD = 'FAULTLENS_HTTP_RESPONSE_WRITTEN'
+HTTP_SOCKET_FIELD = 'FAULTLENS_HTTP_SOCKET_INODE'
 
 
 def validate_service_unit(unit):
@@ -388,13 +398,82 @@ class CommandRunner:
         try:return _capture([sys.executable,'-I','-B','-S',helper,kind,str(sample_seconds)],limit=1048576)
         except (OSError,ValueError,UnicodeError,subprocess.SubprocessError):return Result('unavailable')
 
+    def read_http_peer(self, server, client):
+        """Read the observed server side of one numeric loopback TCP connection."""
+        def endpoint(value):
+            host, port = value
+            if not isinstance(host, str):
+                raise ValueError('Expected a numeric IP address')
+            address = ip_address(host)
+            if not address.is_loopback or (address.version == 6 and (address.scope_id or address.ipv4_mapped)):
+                raise ValueError('Expected an unscoped loopback address')
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError('Invalid TCP port')
+            host = f'[{address}]' if address.version == 6 else str(address)
+            return address.version, f'{host}:{port}'
+
+        family, source = endpoint(server)
+        peer_family, destination = endpoint(client)
+        if family != peer_family:
+            raise ValueError('Mismatched TCP address families')
+        executable = trusted_tool('ss')
+        if executable is None:
+            return Result('missing')
+        try:
+            # Selecting both protocols makes ss include the protocol column. The reader matches TCP only.
+            # An IPv4 client can have a mapped IPv6 peer on a dual-stack listener.
+            return _capture([executable, '-H', '-n', '-O', '-a', '-t', '-u', '-p',
+                             'src', source, 'and', 'dst', destination], timeout=0.5, limit=16384)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Result('unavailable')
+
+    def read_http_service(self, unit):
+        return self._read_service_properties(unit, HTTP_SERVICE_PROPERTIES, timeout=0.5, limit=8192)
+
+    def read_http_worker_identity(self, unit, pid, boot_id):
+        validate_service_unit(unit)
+        if type(pid) is not int or not 1 < pid < 2**31:
+            raise ValueError('Invalid worker PID')
+        if not isinstance(boot_id, str) or not re.fullmatch(r'[0-9a-f]{32}', boot_id) or boot_id == '0' * 32:
+            raise ValueError('Invalid worker boot ID')
+        executable = trusted_tool('journalctl')
+        if executable is None:
+            return Result('missing')
+        fields = '_PID,_TRANSPORT,_SYSTEMD_UNIT,_SYSTEMD_CGROUP,_SYSTEMD_INVOCATION_ID'
+        try:
+            return _capture([executable, '--system', '--boot=' + boot_id, '--output=json', '--no-pager',
+                             '--quiet', '--output-fields=' + fields, f'--lines={HTTP_WORKER_JOURNAL_ROWS}',
+                             f'_PID={pid}', '_SYSTEMD_UNIT=' + unit], timeout=0.5, limit=65536)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Result('unavailable')
+
+    def read_http_response_writer(self, token, boot_id):
+        if not isinstance(token, str) or not re.fullmatch(r'[0-9a-f]{32}', token):
+            raise ValueError('Invalid HTTP probe identity')
+        if not isinstance(boot_id, str) or not re.fullmatch(r'[0-9a-f]{32}', boot_id) or boot_id == '0' * 32:
+            raise ValueError('Invalid HTTP probe boot ID')
+        executable = trusted_tool('journalctl')
+        if executable is None:
+            return Result('missing')
+        fields = ','.join(('_PID', '_TRANSPORT', '_SYSTEMD_UNIT', '_SYSTEMD_CGROUP', '_SYSTEMD_INVOCATION_ID',
+                           'HTTP_RESPONSE_STATUS_CODE', HTTP_PROBE_FIELD, HTTP_WRITTEN_FIELD, HTTP_SOCKET_FIELD))
+        try:
+            return _capture([executable, '--system', '--boot=' + boot_id, '--output=json', '--no-pager',
+                             '--quiet', '--output-fields=' + fields, f'--lines={HTTP_PROBE_JOURNAL_ROWS + 1}',
+                             f'{HTTP_PROBE_FIELD}={token}'], timeout=0.5, limit=32768)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Result('unavailable')
+
     def read_service_properties(self, unit):
+        return self._read_service_properties(unit, SERVICE_PROPERTIES)
+
+    def _read_service_properties(self, unit, keys, *, timeout=2, limit=262144):
         validate_service_unit(unit)
         executable=trusted_tool('systemctl')
         if executable is None: return Result('missing')
         try:
             return _capture([executable,'show','--no-pager','--no-ask-password','--all',
-                '--property='+','.join(SERVICE_PROPERTIES),'--',unit],utc=True)
+                '--property='+','.join(keys),'--',unit], timeout=timeout, limit=limit, utc=True)
         except (OSError,ValueError,UnicodeError,subprocess.SubprocessError): return Result('unavailable')
 
     def read_service_journal(self, unit, *, since_us=None, until_us=None, boot_id=None):
@@ -423,6 +502,18 @@ class CommandRunner:
     def read_atop_extended(self, date: str, start: int, end: int) -> Result:
         return self._read_atop(date, start, end, extended=True)
 
+    def _atop_has_cgroups(self, executable, helper):
+        if not hasattr(self, '_atop_cgroup_support'):
+            try:
+                version = _capture([sys.executable, '-I', '-B', helper, '--version', executable],
+                                   timeout=0.5, limit=4096)
+                match = re.match(r'Version:\s+([0-9]{1,3})\.([0-9]{1,3})\.', version.stdout)
+                self._atop_cgroup_support = (version.returncode == 0 and match is not None
+                                            and (int(match[1]), int(match[2])) >= (2, 11))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self._atop_cgroup_support = False
+        return self._atop_cgroup_support
+
     def _read_atop(self, date: str, start: int, end: int, *, extended: bool) -> Result:
         from .recordings import open_recording, recording_date
         recording_date(date)
@@ -440,8 +531,14 @@ class CommandRunner:
             helper = str(Path(__file__).with_name('_atop_exec.py').resolve())
             from .atop import window_boundary
             profile = ['extended'] if extended else []
-            return _capture([sys.executable, '-I', '-B', helper, executable, str(descriptor), *window, *profile],
-                            pass_fds=(descriptor,), end_when=lambda output: window_boundary(output, end, extended=extended))
+            command = [sys.executable, '-I', '-B', helper, executable, str(descriptor), *window]
+            boundary = lambda output: window_boundary(output, end, extended=extended)
+            if extended and self._atop_has_cgroups(executable, helper):
+                result = _capture([*command, 'extended-cgroups'], pass_fds=(descriptor,), end_when=boundary)
+                if result.state != 'output_limit':
+                    return result
+                os.lseek(descriptor, 0, os.SEEK_SET)
+            return _capture([*command, *profile], pass_fds=(descriptor,), end_when=boundary)
         except FileNotFoundError:
             return Result("recording_missing")
         except PermissionError:

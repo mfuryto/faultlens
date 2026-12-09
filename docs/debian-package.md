@@ -1,6 +1,6 @@
 # Debian package and release verification
 
-Version 1.3.0 is distributed as a downloadable `.deb`, with corresponding source and
+Version 1.4.0 is distributed as a downloadable `.deb`, with corresponding source and
 checksums, through [GitHub Releases](https://github.com/mfuryto/faultlens/releases).
 There is no project APT repository. Additional Ubuntu-server testing is planned by
 the owner after receiving the package; it is follow-up verification, not a functional
@@ -82,6 +82,10 @@ faultlens
 faultlens status
 faultlens investigate --mode now
 ```
+
+`faultlens verify-http-trace` runs the two bundled shared-socket verification
+cases on an eBPF-capable systemd host. It uses existing tracing and transient
+unit permissions and reports the writer PID, invocation, and uncertain outcome.
 
 Installation needs package-manager privileges; launching Faultlens does not. Source
 permissions/retention still control available evidence. No recording or wider access

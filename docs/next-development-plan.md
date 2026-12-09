@@ -24,7 +24,7 @@ The current product explains individual observations and exposes their original 
 | Software and configuration change history | Bounded dpkg action history and same-invocation systemd start/failure sequences are available in Investigate | [System changes](../faultlens/system_changes.py) retains original references and reports source coverage. APT transaction results, unattended-upgrade reports and explicit terminal-to-journal service links are available, along with systemd reload jobs, manager reloads and reported unit configuration issues. Bounded auditd and etckeeper path history can be linked through an exact systemd diagnostic and an ordered service failure. Local Docker and Podman lifecycle reports can be linked to service failures through explicit journal identity. Kernel package history is separate from boot releases and supported driver/firmware runtime reports. Exact boot and component evidence can link a runtime observation to a kernel panic, NVIDIA Xid or iwlwifi microcode report. Other historical configuration sources and additional driver and firmware formats remain open. Current config, file mtime and package installation do not identify a historic effective change, actor or cause. |
 | Readiness and retention | Partial | [preservation.assess](../faultlens/preservation.py), [LinuxSources.recording_inventory](../faultlens/linux.py), [coverage](../faultlens/coverage.py), [pstore](../faultlens/pstore.py). Explicit configured journald values, accessible boots, capacity/retention hints, Atop inventory/gaps and sampling hints, crash sources, and unavailable/truncated outcomes. No per-inquiry coverage checklist across all sources and no Sysstat inventory. A file's existence is not proof of readable samples. [Preservation](../tests/test_preservation.py), [crash coverage](../tests/test_coverage_pstore.py), [journal scope](../tests/test_journal_scope.py). |
 | CLI/TUI incident workflow and export | Partial. Dedicated export is proposed. | [workflows.render](../faultlens/workflows.py), [workspace.page_table](../faultlens/workspace.py), [investigation.finding_detail](../faultlens/investigation.py) and [terminal guide](tui.md). Investigate, Signals, Evidence, original records and `--json` answer “what” and “when” by source. They lack a unified explanation, affected-component timeline, compared alternatives and prioritized discriminating next step. CLI JSON to stdout and interactive copy exist. Dedicated report saving, packaging and sharing do not. [PTY](../tests/test_textual_pty.py), [workspace](../tests/test_textual_workspace.py), [investigation flow](../tests/test_investigation_flow_ui.py). |
-| Scope boundaries | Excluded or unavailable | No daemon, cloud/telemetry, automatic repair, privilege escalation, active probes, packet capture or hardware self-tests. Upstream provider events, absent prior samples, overwritten history, loss during a hard freeze, unrecorded changes, actual actor identity, and exact reboot cause without corroboration are technically unavailable. See [contribution policy](../CONTRIBUTING.md), [architecture](security/architecture.md) and [readiness guidance](readable-results.md). |
+| Scope boundaries | Excluded or unavailable | No daemon, cloud/telemetry, automatic repair, privilege escalation, external network probes, packet capture or hardware self-tests. The local HTTP check requires an explicit request to a loopback endpoint. Upstream provider events, absent prior samples, overwritten history, loss during a hard freeze, unrecorded changes, actual actor identity, and exact reboot cause without corroboration are technically unavailable. See [contribution policy](../CONTRIBUTING.md), [architecture](security/architecture.md) and [readiness guidance](readable-results.md). |
 
 ## Confirmed defects and diagnostic risks
 
@@ -253,3 +253,82 @@ Atop shows a short CPU execution comparison where six preceding intervals are
 contiguous and comparable by recorded host and interval. Workload equivalence,
 broader longitudinal baselines, and full cross-chain or container policy
 correlation remain open.
+
+### Broader Atop comparisons
+
+Investigate compares incident-aligned CPU, memory and swap measurements, plus
+per-device disk and per-interface network measurements in extended recordings.
+Each reported deviation includes a typical value, comparison confidence and a
+prioritized next check. It reuses up to 24 contiguous retained intervals.
+Workload and time-of-day matching across recordings, verified device identity,
+service and process baselines, and recorder readiness remain open.
+
+### Workload matching across days
+
+Extended Atop replay in Investigate now compares the incident interval with
+one interval per matching day, within a bounded two-week lookback. It matches
+the same local time and day type using host configuration and observed
+pre-incident process activity. Per-date coverage explains missing or unmatched
+references. Verified service identity, direct workload-volume evidence,
+per-service and per-process baselines, and recorder readiness remain open.
+
+### Service and process baselines
+
+Investigate compares same-boot systemd failure and restart-schedule reports
+within the selected journal scope. Extended Atop compares process CPU, resident
+memory and major faults by recorded names and instance counts, with matched
+prior days when available. Per-service resource attribution and verified
+executable identity remain open.
+
+### Service resource attribution
+
+Investigate now attributes measured Atop processes to recorded system service
+cgroups and presents resource deviations per unit. Same-boot journal sender
+and manager evidence can support an invocation link. Coverage gaps and
+conflicts remain visible. Verification of membership throughout an interval
+and service-level resource accounting independent of process sampling remain open.
+
+### Direct cgroup resource baselines
+
+Investigate now prefers recorded service cgroup measurements for CPU and
+charged memory and compares direct disk rates and pressure separately from
+process RSS or faults. Missing process membership no longer blocks these
+comparisons. Deltas need recorded continuity, and earlier time-only
+references retain explicit workload uncertainty.
+
+### Cgroup comparisons across invocations
+
+Investigate now separates direct cgroup measurements before and after
+reported systemd restart boundaries. Invocations use manager lifecycle
+evidence and matching journal senders where available. Ambiguous intervals
+remain visible and do not contribute to either phase's median.
+
+### Recovery after restart
+
+Investigate now compares the post-restart resource trajectory with an
+independent normal range and checks same-invocation journal evidence for later
+failure or interruption. It distinguishes normalization, persistent or
+returning deviations, and uncertain follow-up. Application availability
+remains a separate check.
+
+### Application response evidence after restart
+
+Investigate now shows recorded HTTP server responses for the restarted
+invocation using retained structured service logs. It reuses the scoped unit
+journal when needed and distinguishes reported health replies, ordinary
+responses, HTTP errors and inconclusive evidence. When replies are absent,
+the operator can explicitly request a single loopback HTTP check. Its current
+result is shown separately from the historical assessment. The accepted TCP
+socket owner and systemd properties can establish the responding service and
+its invocation when the main process, worker ancestry or trusted worker
+journal metadata supports the link. Worker start timing guards against
+reassigning a surviving process to a newer invocation. A shared socket can be
+attributed when all stable reported owners point to the same invocation.
+A native journal report matching the probe ID, socket inode and status can
+identify the writer and allow attribution to that process's invocation.
+An explicit local kernel trace can identify the writer of the complete final
+header range when compatible tracing and stable process evidence are available.
+The comparison reports
+different services, boots or invocations and incomplete owner evidence. End-to-end
+verification of the original failing operation still requires a check of
+that operation.

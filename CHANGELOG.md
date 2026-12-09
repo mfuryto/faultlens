@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0
+
+- Compare historical host and service baselines across workloads. Show
+  invocation-level resource changes and recovery checks in Investigate.
+- Add explicit loopback HTTP checks and optional bounded kernel tracing.
+  Link supported response evidence to the socket owner's systemd invocation.
+- Include both real shared-socket integration cases in the installed
+  `faultlens verify-http-trace` command.
+
 ## 1.3.0
 
 - Put the investigation answer and first check at the top. Open detailed
