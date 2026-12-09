@@ -122,12 +122,22 @@ END {{ clear(@sequence); clear(@ready); printf("END\\n"); }}
 
 def writer_from_trace(lines, header_span, bytes_received, sent_ns, received_ns):
     """Match the final HTTP header byte range to complete, unambiguous TCP writes."""
-    if lines.count('READY') != 1 or lines[-1:] != ['END']:
-        return KernelEvidence('The kernel trace did not finish with a complete record.')
+    incomplete = KernelEvidence('The kernel trace did not finish with a complete record.')
+    if lines.count('READY') != 1 or lines.count('END') != 1:
+        return incomplete
+    end = lines.index('END')
+    # bpftrace 0.20 prints blank lines and may dump the zeroed scalar @ready
+    # after the END probe. Any other trailing record makes the capture suspect.
+    trailer = [line for line in lines[end + 1:] if line]
+    if trailer not in ([], ['@ready: 0']):
+        return incomplete
+    records = lines[:end]
+    if 'READY' not in records:
+        return incomplete
     reads, writes = [], []
-    for line in lines:
+    for line in records:
         kind, _, fields = line.partition(' ')
-        if line in {'READY', 'END'}:
+        if line == 'READY':
             continue
         if (kind not in {'RX', 'TX'} or len(fields.split()) != (3 if kind == 'RX' else 7)
                 or not re.fullmatch(r'[0-9]{1,20}(?: [0-9]{1,20})*', fields)):

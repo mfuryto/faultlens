@@ -90,6 +90,29 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         stream.feed_eof()
         return stream
 
+    async def test_bpftrace_020_shutdown_output_preserves_writer_evidence(self):
+        for writes, writer in (
+            (b'TX 9701 42 400000000 100 130 30 15\n', KernelWriter(42, 9701, 400000000)),
+            (b'TX 9701 42 400000000 100 110 10 15\nTX 9701 43 500000000 110 130 20 16\n', None),
+        ):
+            with self.subTest(writer=writer):
+                process = Mock(returncode=0, stdout=self.stream(
+                    b'READY\n' + writes + b'RX 130 30 21\nEND\n\n\n@ready: 0\n\n'), stderr=self.stream(b''))
+                evidence = await Capture(process).finish((0, 30), 30, 10, 30)
+                self.assertEqual(writer, evidence.writer)
+                if writer is None:
+                    self.assertIn('multiple processes', evidence.reason)
+
+    async def test_unknown_output_after_end_or_missing_end_rejects_writer(self):
+        for suffix in (b'\n@ready: 0\n', b'END\n\nLost 2 events\n', b'END\n@ready: 1\n',
+                       b'END\nEND\n', b'END\n@ready: 0\n@ready: 0\n', b'END\nRX 130 30 21\n'):
+            with self.subTest(suffix=suffix):
+                process = Mock(returncode=0, stdout=self.stream(
+                    b'READY\nTX 9701 42 400000000 100 130 30 15\nRX 130 30 21\n' + suffix), stderr=self.stream(b''))
+                evidence = await Capture(process).finish((0, 30), 30, 10, 30)
+                self.assertIsNone(evidence.writer)
+                self.assertIn('complete record', evidence.reason)
+
     async def test_native_trace_errors_or_dropped_events_never_identify_a_writer(self):
         process = Mock(returncode=0, stdout=self.stream(b'READY\nRX 130 30 21\nTX 9701 42 400000000 100 130 30 15\nEND\n'),
                        stderr=self.stream(b'Lost 2 events\n'))
