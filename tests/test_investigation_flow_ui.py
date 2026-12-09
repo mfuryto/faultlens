@@ -11,7 +11,7 @@ from faultlens.overview import incidents
 from faultlens.workspace import Entry,source_table
 from tests.test_problem_workflows import Runner,START,END
 from tests.test_incident_overview import OverviewRunner
-from tests.test_service import service_report,ServiceRunner
+from tests.test_service import ServiceRunner
 
 
 class InvestigationFlowWorkspaceTests(unittest.IsolatedAsyncioTestCase):
@@ -128,7 +128,10 @@ class InvestigationFlowWorkspaceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_service_report_pin_reopens_retained_messages_without_requery(self):
         calls=[]
-        async def service(unit):calls.append(unit);return service_report(unit)
+        async def service(unit,**scope):
+            from faultlens.service import collect as collect_service
+            calls.append((unit,scope))
+            return collect_service(unit,ServiceRunner(),**scope)
         app=FaultlensApp(initial_collect=False,service_collector=service);app.snapshots[5]=self.inquiry()
         async with app.run_test(size=(110,34)) as pilot:
             app.open_entry(Entry(('example-worker.service',),{'unit':'example-worker.service'},kind='service'),app.snapshots[5])
@@ -138,7 +141,8 @@ class InvestigationFlowWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(retained,app.data())
             await self.select(app,pilot,6,'service_messages');self.assertIsInstance(app.screen,SourceDialog)
             await pilot.press('enter');self.assertIsInstance(app.screen,DetailDialog)
-            self.assertIs(retained,app.screen.data);self.assertEqual(['example-worker.service'],calls)
+            self.assertIs(retained,app.screen.data)
+            self.assertEqual([('example-worker.service',dict(since_us=START,until_us=END))],calls)
 
     async def test_signals_reuse_inquiry_and_evidence_pin_survives_compact_resize(self):
         report=self.inquiry();calls=[]

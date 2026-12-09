@@ -30,6 +30,18 @@ def linked_records(data,finding):
 def finding_detail(data,finding):
     from .presentation import finding_view
     detail=finding_view(finding)
+    if (finding['rule_id']=='kernel.oom' and 'oom_association' not in finding
+            and data.get('oom_associations_truncated')):
+        detail['What it means']+=' Service association was not evaluated for this report because the investigation limit was reached.'
+    if (finding['rule_id']=='kernel.hung_task' and 'storage_association' not in finding
+            and data.get('storage_associations_truncated')):
+        detail['What it means']+=' Storage association was not evaluated for this report because the investigation limit was reached.'
+    if (finding['rule_id'] in {'systemd.start_job_failed','systemd.service_failed'}
+            and 'service_recovery' not in finding and data.get('service_recovery_truncated')):
+        detail['What it means']+=' Recovery was not evaluated for this report because the investigation limit was reached.'
+    if (finding['rule_id'] in {'systemd.start_job_failed','systemd.service_failed'}
+            and 'network_service_association' not in finding and data.get('network_service_associations_truncated')):
+        detail['What it means']+=' Network pressure was not evaluated for this report because the investigation limit was reached.'
     records=linked_records(data,finding)
     lines=[]
     for record in records[:3]:

@@ -73,6 +73,47 @@ class ServiceWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             await self.ready(pilot,lambda:len(calls)==2 and screen.report is not None)
             self.assertEqual([dict(since_us=start,until_us=end)]*2,calls)
 
+    async def test_service_follows_origin_scope_and_refuses_an_unresolved_boot(self):
+        from dataclasses import replace
+        from faultlens.workspace import Entry
+
+        calls=[]
+        async def collector(unit,**scope):
+            calls.append(scope)
+            return service_report(unit)
+        app=self.app(collector)
+        boot='b'*32
+        start=1767225600000000
+        entry=Entry(('apparmor.service',),{'unit':'apparmor.service'})
+        origin={'inquiry_context':{'mode':'period','requested_boot_filter':-1,
+            'resolved_boot_filter':boot,'requested_window':{
+                'since_realtime_us':start,'until_realtime_us':start+2}}}
+        async with app.run_test(size=(105,32)) as pilot:
+            app.session.settings=replace(app.session.settings,boot_selector='a'*32)
+            screen=ServiceDialog(entry,origin)
+            await app.push_screen(screen)
+            await self.ready(pilot,lambda:screen.report is not None)
+            await pilot.press('r')
+            await self.ready(pilot,lambda:len(calls)==2 and screen.collection_task is None)
+            self.assertEqual([dict(since_us=start,until_us=start+2,boot_id=boot)]*2,calls)
+            await pilot.press('escape')
+
+            context=origin['inquiry_context']
+            context.update(mode='before-restart',
+                           requested_window=dict(since_realtime_us=None,until_realtime_us=None))
+            previous=ServiceDialog(entry,origin)
+            await app.push_screen(previous)
+            await self.ready(pilot,lambda:previous.report is not None)
+            self.assertEqual(dict(boot_id=boot),calls[-1])
+            await pilot.press('escape')
+
+            context['resolved_boot_filter']=None
+            unresolved=ServiceDialog(entry,origin)
+            await app.push_screen(unresolved)
+            await pilot.press('r')
+            self.assertIn('unresolved',str(unresolved.query_one('#service-explanation',Static).render()))
+            self.assertEqual(3,len(calls))
+
     async def test_loading_cancellation_releases_worker_and_preserves_parent(self):
         started=asyncio.Event();cancelled=asyncio.Event()
         async def collector(unit):
@@ -147,3 +188,54 @@ class ServiceWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         with patch('faultlens.ui_collection.collect_arguments',side_effect=child):
             self.assertEqual('service',(await ui_collection.collect_service('apparmor.service'))['command'])
             with self.assertRaises(ValueError):await ui_collection.collect_service('apparmor*.service')
+
+
+class VerificationWorkspaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_later_check_keeps_original_inquiry_and_reports_a_recurrence(self):
+        import json
+        from textual.widgets import Input
+        from faultlens.journal import UNIT_FAILURE_RESULT, UNIT_STARTED
+        from faultlens.service import collect
+        from faultlens.time_window import display
+        from faultlens.workspace import Entry
+        from tests.test_problem_workflows import START, A
+        from tests.test_service_recovery import lifecycle
+
+        unit = 'worker.service'
+        baseline = {'component': unit, 'boot_id': A, 'realtime_us': START + 1_000_000}
+        calls = []
+        async def collector(name, **period):
+            calls.append((name, period))
+            runner = ServiceRunner()
+            runner.journal_result = Result('completed', '\n'.join(json.dumps(row) for row in (
+                lifecycle(UNIT_STARTED, 5, unit=unit, job='done'),
+                lifecycle(UNIT_FAILURE_RESULT, 7, unit=unit))), 0)
+            return collect(name, runner, **period)
+
+        app = FaultlensApp(initial_collect=False, service_collector=collector)
+        origin = {'command': 'investigate'}
+        async with app.run_test(size=(110, 34)) as pilot:
+            entry = Entry(('First check',), {}, {'Next check': 'Look at the original report.'},
+                          'root_cause_hypothesis', navigation={'case': baseline})
+            previous = DetailDialog(entry, origin)
+            await app.push_screen(previous)
+            await pilot.pause()
+            previous.query_one('#check-after-fix', Button).focus()
+            await pilot.press('enter')
+            await pilot.pause()
+            start = START + 4_000_000
+            end = START + 8_000_000
+            app.screen.query_one('#period-start', Input).value = display(str(start))
+            app.screen.query_one('#period-end', Input).value = display(str(end))
+            app.screen.query_one('#period-apply', Button).focus()
+            await pilot.press('enter')
+            async with asyncio.timeout(4):
+                while not isinstance(app.screen, ServiceDialog) or app.screen.report is None:
+                    await pilot.pause(0.01)
+            self.assertEqual([(unit, {'since_us': start, 'until_us': end})], calls)
+            verification = app.screen.report['verification']
+            self.assertIn('1 failure event', verification['Later journal evidence'])
+            self.assertIn('successful start', verification['Start outcome'])
+            self.assertIn('Unverified', verification['Functional verification'])
+            await pilot.press('escape')
+            self.assertIs(previous, app.screen)

@@ -1,6 +1,6 @@
 # Debian package and release verification
 
-Version 1.2.2 is distributed as a downloadable `.deb`, with corresponding source and
+Version 1.3.0 is distributed as a downloadable `.deb`, with corresponding source and
 checksums, through [GitHub Releases](https://github.com/mfuryto/faultlens/releases).
 There is no project APT repository. Additional Ubuntu-server testing is planned by
 the owner after receiving the package; it is follow-up verification, not a functional
@@ -132,7 +132,7 @@ version separately from reproducible application-archive inputs.
 
 ## Release source and checksum verification
 
-The release assets are `faultlens_1.2.2_all.deb`, `faultlens-1.2.2-source.tar.gz`,
+The release assets are `faultlens_1.3.0_all.deb`, `faultlens-1.3.0-source.tar.gz`,
 `release.json` and `SHA256SUMS`. Download them from the same release. Run
 `sha256sum --check SHA256SUMS` in that directory before installation. Checksums detect
 corruption; obtain both assets and checksums through the trusted release page.

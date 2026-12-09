@@ -118,7 +118,7 @@ class PortTests(unittest.TestCase):
         self.assertEqual(128,len(data['sources']['listeners4']['data']['rows']));self.assertEqual(257,len(data['sources']['nftables']['data']['rules']))
         runner=Runner(maximum=True);runner.results[Command.LISTENERS4]=Result('completed','tcp LISTEN 0 0 0.0.0.0:22 *:*\n',0)
         data=collect(runner);self.assertEqual(32,len(data['ports'][0]['policy_references']));self.assertTrue(data['ports'][0]['policy_preview_capped'])
-        data=collect(Runner(),monotonic=iter([0]+[21]*20).__next__);self.assertEqual('unavailable',data['state'])
+        data=collect(Runner(),monotonic=iter([0]+[21]*22).__next__);self.assertEqual('unavailable',data['state'])
         self.assertTrue(all(s['command_state']=='time_limit' for s in data['sources'].values()))
 
     def test_only_fixed_read_only_native_commands_and_no_external_operations(self):
@@ -141,3 +141,79 @@ class PortTests(unittest.TestCase):
 def contextlib_redirect():
     from contextlib import redirect_stderr
     return redirect_stderr(io.StringIO())
+
+
+class ListenerFamilyComparisonTests(unittest.TestCase):
+    def runner(self, *, ipv6_owner=42, ipv6_policy='drop'):
+        runner = Runner()
+        runner.results[Command.LISTENERS6] = Result('completed',
+            f'tcp LISTEN 0 128 [::]:22 [::]:* users:(("worker",pid={ipv6_owner},fd=9))\n', 0)
+        objects = []
+        for family, policy in (('ip', 'accept'), ('ip6', ipv6_policy)):
+            objects.append({'table': {'family': family, 'name': 'example'}})
+            objects.append({'chain': {'family': family, 'table': 'example', 'name': 'input', 'type': 'filter',
+                                      'hook': 'input', 'prio': 0, 'policy': policy}})
+        runner.results[Command.NFT_RULESET] = Result('completed', json.dumps({'nftables': objects}), 0)
+        return runner
+
+    def test_ports_shows_different_captured_input_decisions_for_one_listener_owner(self):
+        data = collect(self.runner())
+        v4, _, _, v6 = data['ports']
+        comparison = v4['family_comparison']
+        self.assertEqual('Different INPUT decisions', comparison['state'])
+        self.assertEqual({4: 'Allowed', 6: 'Blocked'}, comparison['verdicts'])
+        self.assertEqual(comparison, v6['family_comparison'])
+        self.assertEqual('Unknown', data['external_access'])
+        output = io.StringIO()
+        render(data, output)
+        self.assertIn('IPv4 / IPv6 INPUT comparison: Different INPUT decisions', output.getvalue())
+        detail = table('ports_listeners', data)[2][0].detail
+        self.assertEqual(['IPv4: Allowed', 'IPv6: Blocked'], detail['Paired listener decisions'])
+
+    def test_unknown_owner_or_incomplete_target_evidence_cannot_establish_a_difference(self):
+        unpaired = collect(self.runner(ipv6_owner=43))
+        self.assertTrue(all('family_comparison' not in row for row in unpaired['ports']))
+        runner = self.runner()
+        interfaces = json.loads(runner.results[Command.NETWORK_ADDRESSES].stdout)
+        interfaces[0]['addr_info'] = [item for item in interfaces[0]['addr_info'] if item['family'] == 'inet']
+        runner.results[Command.NETWORK_ADDRESSES] = Result('completed', json.dumps(interfaces), 0)
+        incomplete = collect(runner)
+        self.assertEqual('Uncertain', incomplete['ports'][0]['family_comparison']['state'])
+
+
+class RuleOrderTests(unittest.TestCase):
+    def fixture(self, entries):
+        runner = Runner()
+        chain = {'family': 'inet', 'table': 'example', 'name': 'input', 'type': 'filter',
+                 'hook': 'input', 'prio': 0, 'policy': 'accept'}
+        objects = [{'table': {'family': 'inet', 'name': 'example'}}, {'chain': chain}]
+        for handle, (port, verdict, prefix) in enumerate(entries, 1):
+            match = [] if port is None else [{'match': {'op': '==', 'right': port,
+                      'left': {'payload': {'protocol': 'tcp', 'field': 'dport'}}}}]
+            objects.append({'rule': {'family': 'inet', 'table': 'example', 'chain': 'input',
+                                     'handle': handle, 'expr': match + prefix + [{verdict: None}]}})
+        runner.results[Command.NFT_RULESET] = Result('completed', json.dumps({'nftables': objects}), 0)
+        return collect(runner)
+
+    def test_adjacent_nft_rules_show_redundancy_and_shadowed_decision_with_originals(self):
+        data = self.fixture([(22, 'accept', []), (22, 'accept', []), (22, 'drop', [])])
+        self.assertEqual(['Redundant terminal rule', 'Later verdict shadowed'],
+                         [row['state'] for row in data['rule_order']])
+        rows = table('ports_rule_order', data)[2]
+        self.assertEqual((2, 3), (rows[1].detail['Earlier rule']['handle'], rows[1].detail['Later rule']['handle']))
+        output = io.StringIO()
+        render(data, output)
+        self.assertIn('Later verdict shadowed', output.getvalue())
+
+    def test_different_ports_and_intervening_unmodeled_expressions_do_not_establish_shadowing(self):
+        data = self.fixture([(22, 'accept', []), (8080, 'drop', []),
+                             (8080, 'accept', [{'limit': {'rate': 1}}]), (8080, 'drop', [])])
+        self.assertEqual([], data['rule_order'])
+        self.assertFalse(data['rule_order_capped'])
+
+    def test_unconditional_preceding_rule_and_preview_limit(self):
+        data = self.fixture([(None, 'drop', [])] * 40 + [(22, 'accept', [])])
+        self.assertEqual(32, len(data['rule_order']))
+        self.assertTrue(data['rule_order_capped'])
+        simple = self.fixture([(None, 'drop', []), (22, 'accept', [])])
+        self.assertEqual('Later verdict shadowed', simple['rule_order'][0]['state'])

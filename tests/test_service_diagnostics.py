@@ -78,7 +78,8 @@ class GeneralServiceTests(unittest.TestCase):
         self.assertEqual({'Same reported invocation ID':1,'Different reported invocation ID':1,'Unverified invocation':2},data['invocation_summary'])
         self.assertIn('Different reported',record_detail(data,1)['Invocation scope'])
         self.assertIn('not automatically',service.view(data)['Log invocation context'])
-        self.assertEqual('bad',data['journal_records'][2]['unit_metadata']['_SYSTEMD_INVOCATION_ID'])
+        self.assertNotIn('_SYSTEMD_INVOCATION_ID',data['journal_records'][2]['unit_metadata'])
+        self.assertEqual(['_SYSTEMD_INVOCATION_ID'],data['journal_records'][2]['rejected_unit_metadata'])
         row['INVOCATION_ID']='c'*32
         data=collect(unit,rows=[row]);self.assertEqual(1,data['invocation_summary']['Same reported invocation ID'])
 
@@ -120,3 +121,19 @@ class GeneralServiceTests(unittest.TestCase):
         for invalid in (True,-1,'now',None):
             with self.assertRaises(ValueError):followup_window({'reference':{'realtime_us':invalid}})
         self.assertEqual(0,followup_window({'reference':{'realtime_us':1}})[0])
+
+
+class AfterFixTests(unittest.TestCase):
+    def test_empty_or_capped_journal_cannot_verify_nonrecurrence(self):
+        from faultlens.service_diagnostics import after_fix
+        from tests.test_service import service_report
+
+        report = service_report('worker.service')
+        baseline = {'component': 'worker.service', 'boot_id': 'a' * 32, 'realtime_us': 1}
+        report['journal_scope'] = {'since_us': 2, 'until_us': 10}
+        report['journal_records'] = []
+        self.assertIn('Recurrence remains unverified', after_fix(report, baseline)['Later journal evidence'])
+        report['journal']['record_limit_reached'] = True
+        self.assertIn('Coverage is incomplete', after_fix(report, baseline)['Later journal evidence'])
+        report['journal_scope']['since_us'] = 1
+        self.assertIn('Select a later explicit period', after_fix(report, baseline)['Later journal evidence'])

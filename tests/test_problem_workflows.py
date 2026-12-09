@@ -100,7 +100,7 @@ class WorkflowTests(unittest.TestCase):
         many=Runner([event(format(i+1,'032x'),offset=i) for i in range(8)])
         data=collect(many,mode='period',since_us=START,until_us=END)
         self.assertEqual(7,len(data['investigations']));self.assertEqual(1,data['omitted_boot_scopes'])
-        omitted=format(8,'032x')
+        omitted=format(1,'032x')
         self.assertEqual(omitted,json.loads(data['uninterpreted_records']['tail'][omitted])['_BOOT_ID'])
         self.assertEqual('partial',data['state'])
 
@@ -147,12 +147,178 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(2,len(cleared['investigations']))
         with self.assertRaises(ValueError):collect(Runner(),mode='before-restart',boot_index=0)
 
+    def test_cli_retains_validated_systemd_context_without_linking_oom_to_a_unit(self):
+        from faultlens.journal import UNIT_START_FAILED
+
+        oom=event()
+        manager=event(offset=61,mono=20,message='Synthetic service start failed')
+        manager.update(_TRANSPORT='journal',_PID='1',_COMM='systemd',_UID='0',
+            MESSAGE_ID=UNIT_START_FAILED,_SYSTEMD_UNIT='init.scope',
+            UNIT='worker@queue.service',_SYSTEMD_INVOCATION_ID='b'*32,
+            INVOCATION_ID='c'*32,JOB_RESULT='dependency',OBJECT_SYSTEMD_UNIT='invalid/name.service',
+            OBJECT_SYSTEMD_INVOCATION_ID='d'*32)
+        oom.update(_SYSTEMD_INVOCATION_ID=['d'*32,'e'*32],JOB_RESULT='failed\x1b')
+
+        class MetadataRunner(Runner):
+            def read_journal_window(self,start,end,*,boot_id=None,query=None,system=False):
+                rows={None:(oom,manager),'kernel_warnings':(oom,),'systemd_events':(manager,)}[query]
+                return Result('completed','\n'.join(map(json.dumps,rows)),0)
+
+        output=io.StringIO()
+        self.assertEqual(0,main(['investigate','--since-us',str(START),
+            '--until-us',str(END),'--json'],runner=MetadataRunner(),stdout=output))
+        report=json.loads(output.getvalue())
+        child,=report['investigations']
+        oom_record,manager_record=child['journal_records']
+        self.assertEqual(oom['MESSAGE'],oom_record['message'])
+        self.assertNotIn('unit_metadata',oom_record)
+        self.assertEqual(['_SYSTEMD_INVOCATION_ID','JOB_RESULT'],oom_record['rejected_unit_metadata'])
+        self.assertEqual({'_SYSTEMD_UNIT':'init.scope','UNIT':'worker@queue.service',
+            '_SYSTEMD_INVOCATION_ID':'b'*32,'INVOCATION_ID':'c'*32,
+            'OBJECT_SYSTEMD_INVOCATION_ID':'d'*32,'JOB_RESULT':'dependency'},
+            manager_record['unit_metadata'])
+        self.assertEqual(['OBJECT_SYSTEMD_UNIT'],manager_record['rejected_unit_metadata'])
+        candidate,=child['event_search']['queries'][1]['records']
+        self.assertEqual(manager_record,candidate)
+        self.assertEqual('Unknown',report['root_cause'])
+        self.assertEqual({'kernel.oom','systemd.start_job_failed'}, {row['rule_id'] for row in child['findings']})
+
+    def test_overlapping_journal_search_counts_one_copy_and_keeps_both_originals(self):
+        from faultlens.presentation import finding_groups
+        row=event()
+        child,=collect(Runner([row]),mode='period',since_us=START,until_us=END)['investigations']
+        primary,=child['findings']
+        targeted,=child['event_search']['queries'][0]['findings']
+        self.assertEqual([(primary,1,'main')],finding_groups(child))
+        self.assertEqual(1,len(linked_records(child,primary)))
+        self.assertEqual(1,len(linked_records(child,targeted)))
+
+        child['event_search']['queries'][0]['findings'][0]['evidence'][0]['cursor_sha256']=None
+        self.assertEqual(2,sum(count for _,count,_ in finding_groups(child)))
+
+    def test_single_boot_recording_preserves_journal_findings_on_success_and_failure(self):
+        from tests.test_atop import sample
+        for result in (Result('completed',sample(START//1000000+130,period=90),0),Result('timeout')):
+            with self.subTest(result=result.state):
+                runner=Runner([event()])
+                calls=[]
+                def read_atop(date,start,end):
+                    calls.append((date,start,end))
+                    return result
+
+                runner.read_atop=read_atop
+                output=io.StringIO()
+                self.assertEqual(0,main(['investigate','--since-us',str(START),
+                    '--until-us',str(END),'--atop-date','20260101','--json'],
+                    runner=runner,stdout=output))
+                data=json.loads(output.getvalue())
+                child,=data['investigations']
+                from datetime import datetime
+                self.assertEqual([(datetime.fromtimestamp(START//1000000).strftime('%Y%m%d'),
+                                   START//1000000,END//1000000)],calls)
+                self.assertEqual(['kernel.oom'],[finding['rule_id'] for finding in child['findings']])
+                self.assertEqual('Unknown',data['root_cause'])
+                self.assertEqual('available' if result.state=='completed' else 'unavailable',child['atop']['state'])
+                if result.state=='completed':
+                    self.assertEqual('Possible',child['atop']['correlations'][0]['confidence'])
+
+    def test_atop_crosses_local_midnight_and_reports_a_missing_adjacent_file(self):
+        from datetime import datetime
+        from faultlens.recording_presentation import recording_view
+        from tests.test_atop import sample
+
+        midnight=int(datetime(2026,1,2).timestamp())
+        start,end=midnight-60,midnight+60
+        row=event()
+        row['__REALTIME_TIMESTAMP']=str((midnight-15)*1000000)
+        for second in (Result('completed',sample(midnight)+sample(midnight+30),0),
+                       Result('recording_missing')):
+            with self.subTest(second=second.state):
+                runner=Runner([row])
+                calls=[]
+                def read_atop(date,since,until):
+                    calls.append((date,since,until))
+                    return Result('completed',sample(midnight),0) if date=='20260101' else second
+
+                runner.read_atop=read_atop
+                report=collect(runner,mode='period',since_us=start*1000000,until_us=end*1000000,
+                               atop_date='20251201')
+                child,=report['investigations']
+                replay=child['atop']
+                self.assertEqual([('20260101',start,end),('20260102',start,end)],calls)
+                self.assertEqual('Unknown',report['root_cause'])
+                self.assertEqual('kernel.oom',child['findings'][0]['rule_id'])
+                self.assertEqual('Possible',replay['correlations'][0]['confidence'])
+                if second.state=='completed':
+                    self.assertEqual('available',replay['state'])
+                    self.assertEqual([(0,midnight),(1,midnight+30)],
+                        [(row['sample_index'],row['timestamp_s']) for row in replay['samples']])
+                    self.assertEqual([1,1],[row['samples_retained'] for row in replay['recordings']])
+                else:
+                    self.assertEqual('partial',replay['state'])
+                    self.assertEqual('recording_missing',replay['recordings'][1]['reason'])
+                    self.assertEqual(1,len(replay['samples']))
+                    self.assertTrue(any('20260102' in text and 'not found' in text
+                                        for text in recording_view(replay)['What it means']))
+
+    def test_long_atop_inquiry_is_bounded_around_a_finding_not_the_tail(self):
+        from tests.test_atop import sample
+
+        runner=Runner([event(offset=7200,mono=7200000000),
+                       event(offset=14000,mono=14000000000,message='ordinary tail message')])
+        calls=[]
+        def read_atop(date,start,end):
+            calls.append((start,end))
+            return Result('completed',sample(START//1000000+7200),0)
+
+        runner.read_atop=read_atop
+        report=collect(runner,mode='period',since_us=START,until_us=START+14400000000,
+                       atop_date='20260101')
+        replay=report['investigations'][0]['atop']
+        self.assertTrue(replay['window_clipped'])
+        self.assertEqual({(START//1000000+3600,START//1000000+10800)},set(calls))
+        self.assertEqual('available',replay['state'])
+
     def test_independent_crash_source_and_multi_boot_recording_limits_are_preserved(self):
         from tests.support import SyntheticSources
         data=collect(Runner(),mode='period',since_us=START,until_us=END,
-            atop_date='20260101',pstore=True,pstore_collector=SyntheticSources().pstore_snapshot)
+            atop_date='20260101',atop_extended=True,pstore=True,pstore_collector=SyntheticSources().pstore_snapshot)
         self.assertIn('select_one_retained_boot',data['atop']['reason'])
         self.assertTrue(data['pstore']['records'])
         self.assertIn('possible panic signatures',story(data)['answer'])
         self.assertEqual('Unknown',data['root_cause'])
         self.assertTrue(all('pstore' not in child for child in data['investigations']))
+
+
+class InvestigationSummaryTests(unittest.TestCase):
+    def test_explicit_summary_is_private_and_preserves_existing_file(self):
+        import io
+        import stat
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from faultlens.cli import main
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'summary.txt'
+            arguments = ['investigate', '--since-us', str(START), '--until-us', str(END), '--save-summary', str(path)]
+            runner = Runner([event(message='Secret-like original message')])
+            self.assertEqual(0, main(arguments, runner=runner, stdout=io.StringIO()))
+            content = path.read_text()
+            self.assertIn('Next check:', content)
+            self.assertNotIn('Secret-like original message', content)
+            self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
+            self.assertEqual(1, main(arguments, runner=runner, stdout=io.StringIO(), stderr=io.StringIO()))
+            self.assertEqual(content, path.read_text())
+
+    def test_compact_investigation_keeps_scope_details_reachable(self):
+        from faultlens.tui_model import Settings
+        from faultlens.workspace import source_table, workflow_entries
+
+        data = collect(Runner(), mode='period', since_us=START, until_us=END)
+        rows = workflow_entries(data, Settings())
+        self.assertEqual('Investigation answer', rows[0].cells[0])
+        self.assertFalse(any(row.cells[0].startswith('Source coverage:') for row in rows))
+        details = next(row for row in rows if row.kind == 'investigation_details')
+        _, _, expanded = source_table(details, data)
+        self.assertTrue(any(row.cells[0].startswith('Source coverage:') for row in expanded))
+        self.assertTrue(any(row.kind == 'scope_details' for row in expanded))

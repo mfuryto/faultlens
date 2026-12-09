@@ -331,9 +331,11 @@ mutually exclusive. Inclusive bounds apply to every requested journal query befo
 the record cap and are validated again on returned records. Empty bounded results
 do not fall back to a whole boot.
 
-Atop remains a separately labeled two-hour context window, and pstore remains
-unattributed to a time/boot. This does not promise complete evidence for the selected
-period. See [time-selection design](architecture/incident-time-window.md).
+With `investigate --atop-date YYYYMMDD`, the flag opts in to replay and
+Investigate selects the standard local recording dates from its time window.
+Replay is limited to two hours and at most two dates. Missing dates are reported
+separately and usable samples are kept. The technical `diagnose` command uses
+the explicit filename date. Pstore remains unattributed to a time or boot. See [time-selection design](architecture/incident-time-window.md).
 
 ## Unavailable log evidence
 
@@ -495,3 +497,301 @@ Xtables version/save queries preserve their multicall invocation name while usin
 the trusted canonical executable. Source coverage includes the exit code and
 escaped original command errors, so failed execution and unsupported output can
 be investigated separately. No access grant or firewall change is performed.
+
+
+### Offline firewall simulation
+
+Use `faultlens ports --simulate proposal.json` for a readable comparison or
+add `--json` for structured results. In the TUI, open **Network → Port
+accessibility → Simulate** and choose the same JSON file. The TUI uses the
+retained port snapshot. Refresh it when you need a new baseline.
+
+This example compares SSH and HTTPS from the same source and inserts a
+hypothetical SSH drop before handle 5 of an existing nftables INPUT chain.
+Use the family, table, chain and handle from your local **Policy** evidence.
+
+```json
+{
+  "flows": [
+    {"name": "SSH", "source": "198.51.100.8", "destination": "192.0.2.1", "interface": "eth0", "protocol": "tcp", "port": 22},
+    {"name": "HTTPS", "source": "198.51.100.8", "destination": "192.0.2.1", "interface": "eth0", "protocol": "tcp", "port": 443}
+  ],
+  "edits": [
+    {"op": "insert", "family": "inet", "table": "filter", "chain": "input", "before": 5,
+     "rule": {"protocol": "tcp", "port": 22, "verdict": "drop"}}
+  ]
+}
+```
+
+An insert without `before` appends to the selected chain. Replace and delete
+use `handle`; replace also takes a `rule`. Edits are evaluated in file order.
+A filter rule takes TCP or UDP, a destination port and an accept, drop or reject
+verdict. Optional rule fields are `source` and `destination` (numeric CIDRs
+or addresses), `source_port` and `interface`. Flow addresses are numeric
+host addresses. A locally initiated flow requires a source address. Other
+flows can omit it, and missing ports or interfaces can leave a verdict
+unknown. Each file is limited to
+32 KiB, 24 flows and 24 edits.
+
+The default flow path is `input`. Supply the numeric destination as it
+appears at that hook. Use `"path": "forward"` to supply the original
+destination before PREROUTING. The simulator reports the translated
+destination and port, then looks up the translated address in the local
+IPv4 or IPv6 route snapshot. The resulting candidate supplies the egress
+interface for FORWARD and POSTROUTING. An optional `egress_interface`
+overrides that interface for firewall evaluation. Details flag conflicts
+with the route candidate. Proposed FORWARD rules can also match egress.
+
+To model hairpin NAT, use a forwarded flow from an internal client to
+the published address and port. Supply the client's numeric address,
+source port and ingress interface, along with the DNAT and FORWARD
+edits. FaultLens compares the routed backend with the captured router
+interface prefixes. The flow details distinguish a shared on-link
+prefix, same-interface traffic with uncertain topology, and separate
+routed prefixes.
+
+If the client and backend share a link, the backend may reply directly
+to the client. The simulator shows the possible reply tuple and flags
+that this would bypass reverse DNAT. In that case, use SNAT to an
+address on the router's backend-facing link to bring the reply back
+through the router. Changing just the source port preserves the
+possible direct IP path. For separately routed networks, DNAT alone
+can work when the backend already returns through this router.
+
+An SNAT or masquerade address captured on the backend link supports the
+router return path. Unknown topology, an unproven source address or
+ambiguous translation leave it uncertain. The backend route remains
+unverified. Use `"return_path": "same-router"` to compare the conditional
+reverse translations if the reply reaches this router.
+
+To use backend route evidence, add `backend_routing` to the forwarded
+flow. Set `address` to the backend IP and paste the JSON array from the
+backend's `ip -j -4 route show table all` or
+`ip -j -6 route show table all` into `routes`. Optionally paste the
+matching `ip -j -4 rule show` or `ip -j -6 rule show` array into
+`rules`. With routes alone, the simulator shows the lookup under
+assumed standard table order. An optional `mark` describes the packet
+mark at the backend lookup.
+
+The snapshot is used when its IP matches the translated backend. The
+lookup uses the reply destination and port as seen by the backend,
+including any source translation. The details show the selected
+backend route and whether its IP next hop is the client or a captured
+address of this router on the backend link. Another gateway, an
+unresolved policy selector, or ambiguous next hops leave the path
+uncertain. A backend route that selects the client directly takes
+precedence over the hypothetical reverse translation through this router.
+
+Add the JSON array from the backend's `ip -j -4 neigh show` or
+`ip -j -6 neigh show` to `backend_routing.neighbors` to check the
+link-layer next hop. FaultLens matches the selected next-hop IP and
+backend device against ARP or NDP. It compares the MAC with the
+captured MAC on the router's backend-facing interface and with an
+independently known client MAC if supplied as `backend_routing.client_mac`.
+A client IP resolving to the router MAC is consistent with proxy ARP
+or proxy NDP and supports return through the router.
+
+Reachable and permanent records provide address-mapping evidence at
+capture time. Missing, stale, conflicted or unresolved records leave
+the recipient uncertain. With routes alone, FaultLens shows the IP
+next hop and marks link-layer evidence as unavailable. A neighbor
+record leaves live reachability and reply delivery unverified.
+
+FaultLens also reads the router's local proxy neighbor table and kernel
+proxy settings. Hairpin details show whether the kernel can reply on
+behalf of the preserved client IP on the backend-facing link. For IPv4,
+the model checks forwarding and the route used for an ARP request
+from the translated backend address. Ordinary proxy ARP uses a route
+through a different interface, with medium restrictions. An explicit
+proxy ARP entry can also allow that cross-interface case. A reply
+back on the same interface needs `proxy_arp_pvlan`. For IPv6, proxy NDP
+needs enabled IPv6, forwarding, an effective `proxy_ndp` setting, and
+an entry for the client on that link.
+
+Eligible configuration describes a possible kernel response. The
+backend neighbor snapshot shows which MAC the backend selected at capture
+time. Missing settings, unresolved ARP routing, and entries without
+interface evidence can leave proxy eligibility uncertain. Other
+proxy implementations and live solicitation results remain unverified.
+
+When the routed interfaces belong to a captured bridge, the hairpin
+details also assess direct switching. FaultLens looks up the original
+client IP on the ingress interface and the translated backend IP on
+the selected egress interface in the router's ARP or NDP table.
+A unique reachable or permanent neighbor entry can identify each MAC.
+Missing, stale, proxy, conflicting or router-owned entries leave the
+automatic lookup uncertain.
+
+If you have independently verified MAC addresses, add either or both
+to the forwarded flow with
+`"layer2": {"client_mac": "02:00:00:00:00:08", "backend_mac": "02:00:00:00:00:20"}`.
+The bridge check can reuse `backend_routing.client_mac` when
+`layer2.client_mac` is omitted. A supplied MAC can fill a gap in the
+router evidence. A disagreement with a usable router entry leaves
+the affected endpoint uncertain.
+
+FaultLens reads the router's detailed links, bridge ports, VLAN memberships
+and forwarding database. The **direct bridge path** shows the matched ports
+and VLANs. Two isolated ports or two different filtered VLANs block direct
+switching through that bridge. If the backend route points toward the client
+in that case, the reply path becomes uncertain until there is evidence of a
+different path. Missing or conflicting port evidence, shared upstream ports
+and unsupported VLAN arrangements also leave the bridge path uncertain.
+Permitted switching describes the captured bridge rules. Neighbor resolution,
+switching outside the router, and actual delivery remain unverified.
+
+On a VLAN-filtering bridge, the flow details show each port's PVID,
+the modeled ingress framing, and whether the bridge sends that VLAN
+tagged or untagged toward the endpoint. Untagged ingress uses the port's
+PVID. An access port with a single matching untagged VLAN is modeled
+with an untagged endpoint. On a trunk, a dynamically learned FDB entry
+outside the port's PVID supports tagged ingress on that VLAN. This also
+applies to a port without a PVID. If the learned VLAN matches the PVID,
+both tagged and untagged frames can produce the same FDB entry. Static
+or externally learned entries leave ingress tagging uncertain. When
+inferred ingress differs from the port's egress framing, whether the
+endpoint accepts the return traffic remains uncertain.
+
+To supply framing for a tagged backend on VLAN 10 and an untagged client, add
+`"layer2": {"client_tag": "untagged", "backend_tag": 10}` to the flow.
+Each value describes the framing the endpoint sends and expects to
+receive on its bridge port. The router can still look up the MAC
+addresses automatically. The simulation checks both directions for
+that framing. Switching outside the captured bridge remains unverified.
+
+This proposal adds a published SSH port and permits its translated flow.
+The example assumes existing `inet nat prerouting` and `inet filter
+forward` base chains.
+
+```json
+{
+  "flows": [
+    {"name": "Published SSH", "source": "198.51.100.8", "destination": "192.0.2.1",
+     "path": "forward", "interface": "eth0", "egress_interface": "lan0",
+     "protocol": "tcp", "port": 2222}
+  ],
+  "edits": [
+    {"op": "insert", "family": "inet", "table": "nat", "chain": "prerouting",
+     "rule": {"protocol": "tcp", "port": 2222, "verdict": "dnat",
+              "to": {"address": "10.20.0.5", "port": 22}}},
+    {"op": "insert", "family": "inet", "table": "filter", "chain": "forward",
+     "rule": {"protocol": "tcp", "destination": "10.20.0.5", "port": 22,
+              "egress_interface": "lan0", "verdict": "accept"}}
+  ]
+}
+```
+
+DNAT and SNAT support a literal address and port, or either field on its
+own. For source translation, use an existing POSTROUTING NAT chain and
+either `"verdict": "snat", "to": {"address": "10.20.0.1"}` or
+`"verdict": "masquerade"` in the rule. Masquerade uses a single usable
+captured address of the selected egress interface and IP family.
+Automatic translated source ports remain unknown. Multiple base chains
+at a NAT stage, dynamic targets and unresolved matches can leave the
+outcome unknown.
+
+To model a reply, add `"return_path": "same-router"` and an original
+`source_port` to the flow. The model assumes the reply crosses the same
+router and conntrack entry. It looks up the original client address
+after reversing SNAT, independently of the outbound lookup, and uses the
+candidate in the established-state FORWARD check. A candidate on a
+different interface from the request ingress is marked as possible
+asymmetry. INPUT scenarios show the local reply route candidate when a
+client address is supplied and can model the local reply through OUTPUT
+and POSTROUTING.
+
+Use `"path": "output"` for a connection initiated on this host.
+Supply the numeric local `source`, remote `destination`, protocol and
+destination port. Set `mark` to model the packet mark at the first lookup.
+The simulator shows any OUTPUT reroute and the packet tuple after
+POSTROUTING, including supported SNAT or masquerade. A `dnat` edit can
+target an existing OUTPUT NAT chain. Changing the destination address
+triggers a lookup using the translated destination and the packet mark
+at that point. A port-only translation retains the IP route at the DNAT
+step. Later OUTPUT route chains can still trigger a lookup.
+
+For the hypothetical reply, add `source_port` and
+`"return_path": "same-router"`. In an OUTPUT scenario this means the
+reply reaches the same host and conntrack entry. The optional
+`interface` and `reply_mark` describe the reply at PREROUTING. The
+simulator does not infer a reply ingress from the outbound interface.
+It reverses source NAT in PREROUTING and checks the policy route for
+local delivery using the backend as the reply source. For a reply
+arriving from a remote OUTPUT-DNAT backend, INPUT filters before
+priority 100 still see the backend address and port. Reverse DNAT at priority 100 restores
+the original peer for later INPUT filters. Details show the arriving
+tuple, the tuple at INPUT, and the tuple after reverse DNAT when each
+stage is established. Ambiguous chain order or unsupported targets can
+leave the simulation uncertain.
+
+For REDIRECT, use `"verdict": "redirect"` in an existing OUTPUT or
+PREROUTING NAT chain, with an optional `"to": {"port": 8080}`.
+OUTPUT selects `127.0.0.1` or `::1`. PREROUTING requires an explicit
+ingress interface and one suitable captured address. A translated local
+route directs the packet to INPUT. For locally generated traffic, the
+simulator follows the packet through POSTROUTING and loopback
+PREROUTING before evaluating INPUT. A locally generated service reply
+restores the original peer in POSTROUTING. When the client is also
+local, the reply then goes through loopback to the client's INPUT.
+
+For SNAT on a locally initiated loopback path, the modeled service
+receives the translated source address and port. This can be combined
+with OUTPUT REDIRECT or DNAT to a local destination. Under the tracked
+reply assumption, reverse SNAT in OUTPUT restores the client address
+and port. An address change triggers another route lookup. Reverse
+destination translation in POSTROUTING then restores the original peer
+when the request used REDIRECT or DNAT.
+
+Multiple possible ingress addresses, host-dependent inbound loopback
+delivery, dynamic NAT targets and unknown source-port allocation can
+leave the result uncertain. MASQUERADE requires one usable captured
+egress address. A local INPUT verdict describes delivery through the
+modeled firewall. Listener health and application responses remain
+unverified.
+
+The simulator reads `ip -j -4 rule show` and `ip -j -6 rule show` and
+evaluates rules in priority order for each direction. It matches source
+and destination prefixes, ingress interface, IP protocol and port
+ranges against the packet at route lookup. It continues after an empty
+lookup, a throw route or a suppressed prefix. Details show the matched
+rule priority, table and next hop when available.
+
+An earlier rule with unresolved selectors, such as a packet mark or VRF,
+can leave the route uncertain. Unsupported actions, ambiguous next hops
+and unavailable snapshots also leave gaps. A firewall verdict can still
+be evaluated when it does not depend on an unresolved interface.
+A local candidate does not verify the remote path, conntrack state or
+end-to-end reachability.
+
+Use optional `mark` and `reply_mark` fields to specify initial packet
+marks. For a forwarded flow these are the marks at PREROUTING in each
+direction. For an INPUT flow, `mark` is the mark at INPUT and
+`reply_mark` is the mark at the initial local reply route lookup.
+Values are unsigned 32-bit numbers or hexadecimal strings such as
+`"0x20"`. Omitted values are unknown. Use `0` for an unmarked packet.
+An INPUT tuple supplies no evidence of earlier conntrack marking. A
+supported INPUT rule can establish the mark used by the local reply.
+
+Supported nftables filter and OUTPUT route chains can set literal marks,
+copy between packet and conntrack marks, and apply supported bitwise
+operations. Use `"verdict": "set_mark"` or `"verdict": "set_ct_mark"`
+with a `mark` value when editing a supported chain. Values `"packet"`
+and `"conntrack"` copy the corresponding mark.
+
+FORWARD and POSTROUTING changes happen after route lookup. An assignment
+to the connection mark there can still affect the reply route if a
+supported rule restores it onto the reply packet before lookup. On local
+replies, changing the packet mark in an accepting OUTPUT `type route`
+chain can trigger a fresh lookup. OUTPUT filter chains preserve the
+selected route even when they change the mark on the packet.
+
+Details show the original lookup, any modeled OUTPUT reroute and marks
+changed by later hooks. Dynamic assignments, uncertain rule ordering
+and independent legacy marking can leave marks or routes unresolved.
+The proposal stays in memory and no test traffic is sent.
+
+
+Use `faultlens investigate --save-summary ./incident.txt` to save a concise
+local summary containing the scope, findings, next check and coverage gaps.
+The command creates a private file and refuses to overwrite an existing path.
+Original records remain available through the normal evidence views.

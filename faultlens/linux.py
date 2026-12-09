@@ -6,6 +6,9 @@ import stat
 
 class LinuxSources:
     def read(self, path: str, limit: int = 262144) -> str:
+        return self.read_bytes(path, limit).decode("utf-8", errors="strict")
+
+    def read_bytes(self, path: str, limit: int) -> bytes:
         # O_NONBLOCK avoids hanging on a FIFO before fstat can reject it.
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
@@ -15,7 +18,31 @@ class LinuxSources:
                 data = stream.read(limit + 1)
             if len(data) > limit:
                 raise ValueError("Source exceeds size limit")
-            return data.decode("utf-8", errors="strict")
+            return data
+        finally:
+            os.close(fd)
+
+    def read_tail(self, path: str, limit: int) -> tuple[str, bool]:
+        for parent in Path(path).parents:
+            meta = parent.lstat()
+            if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
+                raise ValueError("Untrusted log directory")
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
+                raise ValueError("Untrusted log file")
+            start = max(0, meta.st_size - limit)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                stream.seek(start)
+                data = stream.read(min(limit, meta.st_size))
+            if start:
+                data = data.partition(b'\n')[2]
+            # A writer may still be appending the last record.
+            partial = bool(data and not data.endswith(b'\n'))
+            if partial:
+                data = data.rpartition(b'\n')[0]
+            return data.decode('utf-8'), bool(start) or partial
         finally:
             os.close(fd)
 

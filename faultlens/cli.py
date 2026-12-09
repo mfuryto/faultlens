@@ -292,9 +292,9 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--previous-boot", action="store_true", help="Analyze the previous visible boot (investigate/diagnose).")
     scope.add_argument("--boot", type=boot_index, help="Visible boot index from -128 to 0 (investigate/diagnose).")
-    scope.add_argument("--boot-id", type=boot_identity, help="Optional immutable boot filter with investigate/ssh; selected visible ID with diagnose.")
+    scope.add_argument("--boot-id", type=boot_identity, help="Optional immutable boot filter with investigate, service, ssh or firewall. Selects a visible boot with diagnose.")
     parser.add_argument('--mode',choices=('now','period','before-restart'),help='Primary investigate entry; defaults to now, or period when time boundaries are supplied.')
-    parser.add_argument("--atop-date", type=atop_date, help="Opt-in local atop_YYYYMMDD recording (investigate/diagnose).")
+    parser.add_argument("--atop-date", type=atop_date, help="Opt in to local Atop replay. Diagnose uses the filename date. Investigate chooses dates from its time window.")
     parser.add_argument("--atop-extended", action="store_true", help="Opt in to disk, network and process resource rows; requires --atop-date with investigate/diagnose.")
     parser.add_argument("--history", action="store_true", help="Inspect preservation configuration and metadata (check only).")
     parser.add_argument("--pstore", action="store_true", help="Inspect bounded live pstore crash records (investigate/diagnose; no boot attribution).")
@@ -315,7 +315,14 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
     parser.add_argument("--include-current", action="store_true", help="Include the current visible boot in incidents selection.")
     parser.add_argument("--show-evidence", action="store_true", help="Show retained original evidence locally (investigate/diagnose/service/ssh).")
     parser.add_argument("--search-firewall", action="store_true", help="Inspect supported kernel firewall reports and bounded packet-pattern indicators (investigate/diagnose).")
+    parser.add_argument('--simulate', metavar='FILE', help='Compare a JSON rule proposal with the current nftables INPUT snapshot (ports only).')
+    parser.add_argument('--save-summary', metavar='FILE',
+                        help='Save the Investigate summary locally to a new file without raw records.')
     args = parser.parse_args(argv)
+    if args.save_summary and args.command != 'investigate':
+        parser.error('--save-summary requires investigate.')
+    if args.simulate is not None and args.command != 'ports':
+        parser.error('--simulate requires ports.')
     if args.window is not None and args.command not in {'ssh','firewall'}:parser.error('--window is supported only with ssh or firewall.')
     if args.command in {'ssh','firewall'}:
         args.window=args.window or ('period' if args.since_us is not None or args.until_us is not None else 'day' if args.command=='firewall' else 'boot')
@@ -365,7 +372,9 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
         parser.error("Pstore analysis is supported only with diagnose.")
     if args.history and args.command not in {"check", "health"}:
         parser.error("Preservation assessment is supported only with check or health.")
-    if args.command not in {"diagnose","investigate","ssh","firewall"} and (args.previous_boot or args.boot is not None or args.boot_id is not None or args.atop_date is not None):
+    if args.command=='service' and (args.previous_boot or args.boot is not None or args.atop_date is not None):
+        parser.error('Service boot selection requires an immutable --boot-id.')
+    if args.command not in {"diagnose","investigate","ssh","firewall","service"} and (args.previous_boot or args.boot is not None or args.boot_id is not None or args.atop_date is not None):
         parser.error("Boot selection is supported only with diagnose.")
     if args.sockets and args.command not in {"network", "security", "investigate"}:
         parser.error("Socket collection is supported only with network or security.")
@@ -379,7 +388,21 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
                        pstore_collector=pstore_collector, pstore_archive_collector=pstore_archive_collector)
         if args.command=='ports':
             from .ports import collect
-            data=collect(runner)
+            if args.simulate is None:
+                data=collect(runner)
+            else:
+                from .firewall_simulation import read_proposal, render, simulate
+                try:
+                    proposal=read_proposal(args.simulate)
+                    data=simulate(collect(runner),proposal)
+                except ValueError as error:
+                    print(safe_text('Invalid firewall simulation proposal. '+str(error)),file=stderr)
+                    return 2
+                if args.json:
+                    print(json.dumps(data,ensure_ascii=True,allow_nan=False),file=stdout)
+                else:
+                    render(data,stdout)
+                return 0
         elif args.command=='firewall':
             from .firewall_state import collect
             data=collect(runner,sources=sources,window=args.window,since_us=args.since_us,until_us=args.until_us,
@@ -390,7 +413,7 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
                 boot_id=args.boot_id,system_journal=args.system_journal)
         elif args.command=='service':
             from .service import collect
-            data=collect(args.unit,runner,since_us=args.since_us,until_us=args.until_us)
+            data=collect(args.unit,runner,since_us=args.since_us,until_us=args.until_us,boot_id=args.boot_id)
         elif args.command=='investigate':
             from .workflows import collect
             data=collect(runner,sources=sources,mode=args.mode,boot_index=args.boot,boot_id=args.boot_id,
@@ -440,6 +463,13 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
                 attach_sessions(data,runner)
                 from .system_resources import attach as attach_resources
                 attach_resources(data,runner,args.sample_seconds)
+        if args.save_summary:
+            from .workflows import save_summary
+            try:
+                save_summary(data, args.save_summary)
+            except OSError:
+                print('Could not save the summary. Choose a new writable file.', file=stderr)
+                return 1
         if args.json:
             print(json.dumps(data, ensure_ascii=True, allow_nan=False), file=stdout)
         elif args.command=='ports':

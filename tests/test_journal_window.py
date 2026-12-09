@@ -25,6 +25,25 @@ class WindowRunner(SearchRunner):
 
 
 class JournalWindowTests(unittest.TestCase):
+    def test_native_journal_queries_request_systemd_fields_without_widening_scope(self):
+        runner=CommandRunner()
+        with patch('faultlens.commands.trusted_tool',return_value='/usr/bin/journalctl'),patch(
+                'faultlens.commands._capture',return_value=Result('completed','',0)) as capture:
+            runner.read_journal_window(10,20,boot_id=BOOT,query='systemd_events',system=True)
+            runner.read_system_boot(BOOT)
+            runner.read_service_journal('worker.service',boot_id=BOOT)
+        for call in capture.call_args_list:
+            args=call.args[0]
+            fields=next(arg.split('=',1)[1].split(',') for arg in args if arg.startswith('--output-fields='))
+            self.assertTrue({'_SYSTEMD_UNIT','UNIT','_SYSTEMD_INVOCATION_ID','INVOCATION_ID','JOB_RESULT','JOB_ID','JOB_TYPE','CONFIG_FILE','CONFIG_LINE'}<=set(fields))
+            self.assertIn('--boot='+BOOT,args)
+            self.assertIn('--system',args)
+        window=capture.call_args_list[0].args[0]
+        self.assertIn('--since=@0.000010',window)
+        self.assertEqual(['_PID=1','_COMM=systemd','_UID=0','MESSAGE=Reloading.','MESSAGE=Reloading...'],
+                         window[window.index('+')+1:])
+        self.assertIn('--until=@0.000020',window)
+
     def test_exact_id_scope_and_boundary_are_kept_without_latest_tail_fallback(self):
         runner = WindowRunner([record(realtime=900, monotonic=10)])
         data = diagnose(runner, boot_id=BOOT, system_journal=True, until_us=1000)

@@ -153,6 +153,46 @@ class ServiceTests(unittest.TestCase):
         self.assertIn('--until=@1767225600.000001',argv)
         self.assertNotIn('--boot=0',argv)
 
+    def test_period_boot_filter_reaches_native_query_and_rejects_other_boots(self):
+        boot='b'*32
+        start=1767225600000000
+        output=io.StringIO()
+        runner=ServiceRunner()
+        args=['service','--unit','apparmor.service','--json','--boot-id',boot,
+              '--since-us',str(start),'--until-us',str(start+2)]
+        self.assertEqual(0,main(args,runner=runner,stdout=output))
+        self.assertEqual(boot,runner.period['boot_id'])
+        self.assertEqual(3,len(json.loads(output.getvalue())['journal_records']))
+        row=journal_record('Wrong boot')
+        row['_BOOT_ID']='d'*32
+        runner.journal_result=Result('completed',json.dumps(row),0)
+        result=service.collect('apparmor.service',runner,boot_id=boot)
+        self.assertEqual('unavailable',result['journal']['state'])
+        self.assertEqual([],result['journal_records'])
+        with patch('faultlens.commands.trusted_tool',return_value='/usr/bin/journalctl'),patch('faultlens.commands._capture') as capture:
+            CommandRunner().read_service_journal('apparmor.service',boot_id=boot,since_us=start,until_us=start+2)
+        self.assertIn('--boot='+boot,capture.call_args.args[0])
+        self.assertIn('--since=@1767225600.000000',capture.call_args.args[0])
+
+    def test_period_keeps_boot_local_order_when_wall_clock_goes_backward(self):
+        rows=[journal_record('native sentinel',0),journal_record('first',1),
+              journal_record('second',2),journal_record('same monotonic time',3)]
+        rows[0]['__REALTIME_TIMESTAMP']='1767225600000009'
+        rows[1]['__REALTIME_TIMESTAMP']='1767225600000008'
+        rows[3]['__MONOTONIC_TIMESTAMP']=rows[2]['__MONOTONIC_TIMESTAMP']
+        other_boot=[journal_record('other boot',index) for index in range(4,201)]
+        for row in other_boot:
+            row['_BOOT_ID']='d'*32
+        raw='\n'.join(map(json.dumps,rows+other_boot))
+        retained,limited,unsupported=service.records(raw,'apparmor.service',
+            since_us=1767225600000000,until_us=1767225600000200)
+        self.assertTrue(limited)
+        self.assertEqual(0,unsupported)
+        self.assertEqual(200,len(retained))
+        self.assertEqual(['first','second','same monotonic time','other boot'],
+                         [row['message'] for row in retained[:4]])
+        self.assertEqual(2,len({row['reference']['boot_id'] for row in retained}))
+
     def test_property_identity_and_incomplete_or_duplicate_output_are_rejected(self):
         text=ServiceRunner().read_service_properties('apparmor.service').stdout
         for raw in (text.replace('Id=apparmor.service','Id=other.service'),text+'Id=apparmor.service\n',text.replace('Result=exit-code\n',''),text.replace('ExecMainStatus=1','ExecMainStatus=bad')):

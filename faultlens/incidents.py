@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass, field
 import re
 
 from .commands import Command, CommandRunner
-from .journal import BOOT_ID, JOURNAL_DROPPED, JOURNAL_MISSED, MAX_RECORDS, SHUTDOWN_REQUEST, UNIT_START_FAILED, boots, entries, evidence_record, validate_window
+from .journal import BOOT_ID, JOURNAL_DROPPED, JOURNAL_MISSED, MAX_RECORDS, SERVICE_LIFECYCLE, SHUTDOWN_REQUEST, UNIT_OOM_KILL, UNIT_START_FAILED, boots, entries, evidence_record, validate_window
 from .models import report
 from .reconstruction import describe, timeline
 
@@ -53,6 +53,8 @@ KERNEL_RULES = (
 )
 # Full-message detector signatures: task names are matched but never copied into findings.
 TASK_NAME = r'[^\x00-\x1f\x7f-\x9f]{1,64}'
+HUNG_TASK = re.compile(r'INFO: task (?P<task>'+TASK_NAME+r'):(?P<pid>[0-9]{1,10})'
+                      r' blocked(?P<io_wait> in I/O wait)? for more than (?P<seconds>[0-9]{1,19}) seconds\.\n?')
 STALL_RULES = (
     ('kernel.soft_lockup', 'Kernel watchdog reported a soft lockup',
      re.compile(r'watchdog: BUG: soft lockup - CPU#(?P<cpu>[0-9]{1,10}) stuck for (?P<seconds>[0-9]{1,10})s! \['
@@ -62,7 +64,7 @@ STALL_RULES = (
      re.compile(r'(?:watchdog|NMI watchdog): Watchdog detected hard LOCKUP on cpu (?P<cpu>[0-9]{1,10})\n?'),
      'critical', 'Review nearby kernel records and available crash evidence; a detector report does not prove hardware failure.'),
     ('kernel.hung_task', 'Kernel reported a blocked task',
-     re.compile(r'INFO: task ' + TASK_NAME + r':(?P<pid>[0-9]{1,10}) blocked for more than (?P<seconds>[0-9]{1,19}) seconds\.\n?'),
+     HUNG_TASK,
      'warning', 'Review nearby storage, filesystem and scheduling evidence; a blocked task alone does not identify the cause.'),
 )
 
@@ -74,7 +76,7 @@ def stall_finding(entry):
         match = pattern.fullmatch(entry.message)
         if not match:
             continue
-        fields = {key: int(value) for key, value in match.groupdict().items()}
+        fields = {key: int(value) for key, value in match.groupdict().items() if key not in {'task','io_wait'}}
         if (any(fields.get(key, 0) > 2**31 - 1 for key in ('cpu', 'pid'))
                 or ('seconds' in fields and not 1 <= fields['seconds'] <=
                     (2**32 - 1 if rule_id == 'kernel.soft_lockup' else 2**63 - 1))):
@@ -85,7 +87,9 @@ def stall_finding(entry):
         if 'seconds' in fields:
             key = 'reported_blocked_more_than_seconds' if rule_id == 'kernel.hung_task' else 'reported_stuck_seconds'
             measurements[key] = fields['seconds']
-        return Finding(rule_id, title, title + ' in the selected journal tail.',
+        observation = ('Kernel reported a blocked task in I/O wait.' if match.groupdict().get('io_wait')
+                       else title + ' in the selected journal tail.')
+        return Finding(rule_id, title, observation,
             'Confirmed', severity, [entry.reference()],
             'A kernel-transport record matches a complete supported detector signature; numeric fields are range-checked.',
             {'minimum_matching_records': 1},
@@ -175,6 +179,27 @@ def analyze(records) -> list[Finding]:
                     [entry.reference()], 'Trusted PID/comm metadata and the structured systemd message ID match.',
                     {'minimum_matching_records': 1}, ('A failed start job is not proof of a system-wide outage.',),
                     ('Inspect the referenced job and its dependencies locally.',)))
+            lifecycle=SERVICE_LIFECYCLE.get(entry.message_id)
+            if entry.uid=='0' and lifecycle and entry.message_id!=UNIT_START_FAILED:
+                unit=dict(entry.unit_metadata).get('UNIT','')
+                if unit.endswith('.service'):
+                    title={'failed':'Systemd reported a service failure',
+                           'restart':'Systemd scheduled a service restart',
+                           'starting':'Systemd reported a service start attempt',
+                           'started':'Systemd reported a completed service start job',
+                           'stopped':'Systemd reported that a service stop job completed'}[lifecycle]
+                    findings.append(Finding('systemd.service_'+lifecycle,title,title+'.',
+                        'Confirmed','warning' if lifecycle=='failed' else 'informational',[entry.reference()],
+                        'Root PID 1 recorded a supported service lifecycle message ID.',
+                        {'minimum_matching_records':1},
+                        ('A manager report does not establish application availability or incident cause.',),
+                        ('Inspect the original unit, invocation and surrounding service events.',)))
+            if entry.uid == '0' and entry.message_id == UNIT_OOM_KILL:
+                findings.append(Finding('systemd.oom_kill', 'Systemd reported a unit OOM kill',
+                    'PID 1 reported an OOM kill in a unit.', 'Confirmed', 'warning',
+                    [entry.reference()], 'The manager recorded the structured unit OOM message ID.',
+                    {'minimum_matching_records': 1}, ('The unit report alone does not identify a kernel victim PID or the cause of memory pressure.',),
+                    ('Compare the original unit and invocation fields with the kernel victim report.',)))
             if entry.message_id == SHUTDOWN_REQUEST:
                 findings.append(Finding('systemd.shutdown_marker', 'Systemd recorded a shutdown marker',
                     'PID 1 recorded the structured shutdown message ID.', 'Confirmed', 'informational',
@@ -223,13 +248,31 @@ def history(runner=None, *, system_journal=False):
     return data
 
 
-def _security_result(data):
+def _security_result(data, records=(), *, show_evidence=False):
+    from .oom_association import attach
+    attach(data,records)
+    queries=data.get('event_search',{}).get('queries',[])
+    if any(finding['rule_id'] in {'kernel.io_error','kernel.filesystem_error','kernel.hung_task'}
+           for source in (data,*queries) for finding in source['findings']):
+        from .storage_association import attach as attach_storage
+        attach_storage(data,records)
+    if any(finding['rule_id'] in {'systemd.start_job_failed','systemd.service_failed'}
+           for source in (data,*queries) for finding in source['findings']):
+        from .service_recovery import attach as attach_recovery
+        attach_recovery(data,records)
     from .security_analysis import assess
     assess(data)
+    if any(finding['rule_id'] in {'systemd.start_job_failed','systemd.service_failed'}
+           for source in (data,*queries) for finding in source['findings']):
+        from .network_service_association import attach as attach_network
+        attach_network(data,records)
+    if not show_evidence:
+        for query in queries:
+            query.pop('records',None)
     return data
 
 
-def diagnose(runner=None, boot_index=None, atop_date=None, *, system_journal=False, search_events=False, boot_id=None, until_us=None, since_us=None, atop_extended=False, search_ssh=False, show_evidence=False, search_firewall=False):
+def diagnose(runner=None, boot_index=None, atop_date=None, *, system_journal=False, search_events=False, boot_id=None, until_us=None, since_us=None, atop_extended=False, incident_aligned_atop=False, search_ssh=False, show_evidence=False, search_firewall=False):
     validate_window(since_us, until_us)
     if type(show_evidence) is not bool:
         raise ValueError('Invalid evidence view option')
@@ -287,7 +330,7 @@ def diagnose(runner=None, boot_index=None, atop_date=None, *, system_journal=Fal
     if data['state'] != 'available':
         data['boot_selection']['state'] = 'listing_unavailable'
         data['limitations'].append('Boot selection could not be resolved from the available listing; no fallback boot was queried.')
-        return _security_result(data)
+        return _security_result(data,show_evidence=show_evidence)
     # Resolve the scope-local selector before candidate search or tail collection.
     selected = next((boot for boot in data['boots'] if
                      (boot['boot_id'] == boot_id if boot_id is not None else boot['index'] == boot_index)), None)
@@ -295,7 +338,7 @@ def diagnose(runner=None, boot_index=None, atop_date=None, *, system_journal=Fal
         data['boot_selection']['state'] = 'not_visible'
         data.update(state='unavailable')
         data['limitations'].append('The requested boot is not visible in the bounded listing for this scope. This does not prove that the boot did not occur.')
-        return _security_result(data)
+        return _security_result(data,show_evidence=show_evidence)
     data['boot_selection']['state'] = 'resolved'
     data.update(selected_boot=selected, state='unavailable', coverage='unavailable')
     if search_firewall:
@@ -308,7 +351,7 @@ def diagnose(runner=None, boot_index=None, atop_date=None, *, system_journal=Fal
                                                since_us=since_us, until_us=until_us)
     if search_events:
         from .event_search import search
-        data['event_search'] = search(runner, selected['boot_id'], system=system_journal, show_evidence=show_evidence,since_us=since_us,until_us=until_us)
+        data['event_search'] = search(runner, selected['boot_id'], system=system_journal, show_evidence=True,since_us=since_us,until_us=until_us)
     if since_us is not None:
         result = runner.read_boot_window(selected['boot_id'], since_us, until_us=until_us, system=system_journal)
     elif until_us is not None:
@@ -321,7 +364,7 @@ def diagnose(runner=None, boot_index=None, atop_date=None, *, system_journal=Fal
                                   'parse_state': 'not_attempted'}
     if result.state != 'completed' or result.returncode != 0:
         data['limitations'].append('Journal collection failed, timed out, exceeded the byte limit or was inaccessible.')
-        return _security_result(data)
+        return _security_result(data,show_evidence=show_evidence)
     try:
         records, limited, unsupported = entries(result.stdout, selected['boot_id'],
             validator=(lambda entry: (since_us is None or entry.realtime_us >= since_us) and
@@ -330,7 +373,7 @@ def diagnose(runner=None, boot_index=None, atop_date=None, *, system_journal=Fal
     except ValueError:
         data['journal_collection']['parse_state'] = 'invalid'
         data['limitations'].append('Journal records were malformed, ambiguous or outside the selected boot or requested time boundary.')
-        return _security_result(data)
+        return _security_result(data,show_evidence=show_evidence)
     if show_evidence:
         data['journal_records'] = [evidence_record(entry) for entry in records]
     data['journal_collection']['parse_state'] = 'valid' if records else 'empty'
@@ -359,5 +402,6 @@ def diagnose(runner=None, boot_index=None, atop_date=None, *, system_journal=Fal
         data['limitations'].append('No supported event signatures matched the readable retained tail; the cause remains unknown.')
     if atop_date is not None:
         from .atop import attach
-        attach(data, records, runner, atop_date, extended=atop_extended)
-    return _security_result(data)
+        attach(data, records, runner, atop_date, extended=atop_extended,
+               inquiry_window=(since_us,until_us) if incident_aligned_atop else None)
+    return _security_result(data,records,show_evidence=show_evidence)

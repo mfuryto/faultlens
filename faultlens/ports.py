@@ -1,6 +1,8 @@
 """Independent local port evidence with explicit limits on external accessibility."""
 from datetime import datetime,timezone
 import ipaddress
+import json
+import re
 import time
 from .commands import Command,CommandRunner,Result
 from .models import report
@@ -66,6 +68,53 @@ def binding(row,addresses):
         'ipv4_via_ipv6':'Unknown; per-socket IPV6_V6ONLY not collected' if family==6 else 'not_applicable'}
 
 
+def compare_listener_families(ports, snapshots):
+    """Compare wildcard listeners owned by the same observed process."""
+    groups = {}
+    for index, row in enumerate(ports):
+        owners = row['owners']
+        if row['binding']['kind'] != 'wildcard' or not owners or any(not owner['process_reference'] for owner in owners):
+            continue
+        identities = {(owner['process_reference']['pid'], owner['process_reference']['start_ticks']) for owner in owners}
+        if len(identities) != 1:
+            continue
+        key = (row['protocol'], row['port'], next(iter(identities)))
+        groups.setdefault(key, {}).setdefault(row['family'], []).append(index)
+    for families in groups.values():
+        if set(families) != {4, 6}:
+            continue
+        if any(len(families[family]) != 1 for family in (4, 6)):
+            for indices in families.values():
+                for index in indices:
+                    ports[index]['family_comparison'] = {
+                        'state': 'Uncertain', 'reason': 'Multiple wildcard sockets match this owner and port.',
+                    }
+            continue
+        indexes = {family: families[family][0] for family in (4, 6)}
+        peers = {family: ports[index] for family, index in indexes.items()}
+        sources = {family: row['firewall']['effective_sources'] for family, row in peers.items()}
+        verdicts = {family: row['firewall']['summary'] for family, row in peers.items()}
+        versions = {family: (snapshots[f'iptables{family}_backend']['data'] or {}).get('original', '')
+                    for family in (4, 6)}
+        legacy_pair = (sources[4] == ['iptables4'] and sources[6] == ['iptables6']
+                       and all('(legacy)' in version for version in versions.values()))
+        compatible = sources[4] == sources[6] == ['nftables'] or legacy_pair
+        covered = all(not row['binding']['address_preview_capped'] and any(
+            not endpoint.is_loopback and not endpoint.is_multicast
+            for endpoint in (ipaddress.ip_address(item['address']) for item in row['binding']['addresses']))
+            for row in peers.values())
+        if compatible and covered and all(value in ('Allowed', 'Blocked') for value in verdicts.values()):
+            if verdicts[4] == verdicts[6]:
+                state, reason = 'Same observed decision', 'The captured INPUT decisions agree on the modeled local targets.'
+            else:
+                state, reason = 'Different INPUT decisions', 'The captured INPUT policy permits one family and blocks the other.'
+        else:
+            state, reason = 'Uncertain', 'The families lack comparable determinate INPUT decisions and local target evidence.'
+        comparison = {'state': state, 'reason': reason, 'port_indices': indexes, 'verdicts': verdicts, 'sources': sources}
+        for row in peers.values():
+            row['family_comparison'] = comparison
+
+
 def collect(runner=None,*,monotonic=time.monotonic):
     runner=runner or CommandRunner();started=monotonic();data=report('ports',[])
     data.update(sources={},ports=[],translations=[],policies=[],external_verification={'state':'not_performed','observations':[]},
@@ -91,9 +140,12 @@ def collect(runner=None,*,monotonic=time.monotonic):
         ('nftables',Command.NFT_RULESET,firewall_rules.nft),('iptables4',Command.IPTABLES_SAVE,lambda raw:firewall_rules.iptables(raw,'ip')),
         ('iptables6',Command.IP6TABLES_SAVE,lambda raw:firewall_rules.iptables(raw,'ip6')),
         ('iptables4_backend',Command.IPTABLES_VERSION,lambda raw:{'original':raw}),
-        ('iptables6_backend',Command.IP6TABLES_VERSION,lambda raw:{'original':raw})):
+        ('iptables6_backend',Command.IP6TABLES_VERSION,lambda raw:{'original':raw}),
+        ('rules4',Command.NETWORK_RULES4,lambda raw:{'rows':context.routing_rules(raw)}),
+        ('rules6',Command.NETWORK_RULES6,lambda raw:{'rows':context.routing_rules(raw)})):
         read(name,lambda command=command:runner.run(command),parse)
     indexed,data['policies']=port_rules.index(data['sources'])
+    data['rule_order'], data['rule_order_capped'] = port_rules.adjacent_rule_order(data['sources']['nftables'])
     translations=port_rules.translations(indexed,data['sources'])
     data['translations']=translations[:MAX_PORTS];data['translation_preview_capped']=len(translations)>MAX_PORTS
     addresses=(data['sources']['addresses']['data'] or {}).get('rows',[])
@@ -116,6 +168,7 @@ def collect(runner=None,*,monotonic=time.monotonic):
             'local':row['local'],'socket':row,'binding':binding(row,addresses),'owners':owners,'policy_references':refs,'policy_preview_capped':capped,
             'external_access':'Unknown','external_test':'not_performed'})
         data['ports'][-1]['firewall']=policy.evaluate(data['ports'][-1])
+    compare_listener_families(data['ports'], data['sources'])
     for translation in data['translations']:
         refs=[{'source':translation['source'],'rule_index':translation['rule_index'],'hooks':translation['hooks'],
             'association':'Translation declaration; packet path not established'}]
@@ -140,4 +193,20 @@ def collect(runner=None,*,monotonic=time.monotonic):
     available=sum(s['state']=='available' for s in data['sources'].values())
     data['state']='available' if available==len(data['sources']) else 'partial' if available else 'unavailable'
     if processes and processes['state'] in {'partial','unavailable'} and data['state']=='available':data['state']='partial'
+    # Optional router evidence does not determine listener or firewall coverage.
+    interfaces = sorted({row['ifname'] for row in addresses
+                         if row['ifname'] not in ('.', '..', 'all', 'default')
+                         and re.fullmatch(r'[A-Za-z0-9_.:-]{1,15}', row['ifname'])})[:64]
+    settings = getattr(runner, 'read_proxy_settings', None)
+    read('proxy_settings', lambda: settings(interfaces) if settings else Result('unavailable'), json.loads)
+    for family, command in ((4, Command.NETWORK_PROXY4), (6, Command.NETWORK_PROXY6)):
+        read(f'proxy{family}', lambda command=command: runner.run(command),
+             lambda raw: {'rows': context.neighbors(raw, family)})
+    for key, command in (('link_details', Command.NETWORK_LINK_DETAILS), ('bridge_ports', Command.BRIDGE_PORTS),
+                         ('bridge_vlans', Command.BRIDGE_VLANS), ('bridge_fdb', Command.BRIDGE_FDB)):
+        read(key, lambda command=command: runner.run(command),
+             lambda raw: {'rows': context.documents(raw, max_rows=2048)})
+    for family, command in ((4, Command.NETWORK_NEIGHBORS4), (6, Command.NETWORK_NEIGHBORS6)):
+        read(f'neighbors{family}', lambda command=command: runner.run(command),
+             lambda raw, family=family: {'rows': context.neighbors(raw, family, max_rows=2048)})
     data['collected_at']=datetime.now(timezone.utc).isoformat();return data

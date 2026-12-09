@@ -1,3 +1,15 @@
+# FaultLens 1.3.0 release scope
+
+Investigate prioritizes the answer, first check and relevant findings.
+The complete retained evidence is available in a separate view. This release
+also includes the scoped incident and firewall changes from the 1.3.0
+candidates, an explicit local summary export and a bounded recorded CPU
+comparison.
+
+Publication uses the exact protected main revision, the unchanged locked
+wheels, reproducible package and source assets, and the dated
+[dependency audit](security/dependency-audit-1.3.0.json).
+
 # Faultlens 1.2.2 release scope
 
 Version 1.2.2 adds terminal text and table row copying, more specific collection

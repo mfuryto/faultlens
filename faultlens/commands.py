@@ -12,7 +12,11 @@ from datetime import datetime, timezone
 import subprocess
 import time
 
-from .journal import MAX_REALTIME_US, SHUTDOWN_REQUEST, UNIT_START_FAILED, validate_window
+from .journal import CONTAINER_FIELDS, MANAGER_RELOAD_MESSAGES, MAX_REALTIME_US, PODMAN_EXECUTABLES, SYSTEMD_EVENT_IDS, SHUTDOWN_REQUEST, SYSTEMD_FIELDS, UNIT_OOM_KILL, validate_window
+
+JOURNAL_OUTPUT_FIELDS = '--output-fields='+','.join((
+    'MESSAGE','MESSAGE_ID','ERRNO','_TRANSPORT','_PID','_COMM','_UID','PRIORITY','_BOOT_ID','_KERNEL_DEVICE',*SYSTEMD_FIELDS,*CONTAINER_FIELDS,
+))
 
 
 class Command(Enum):
@@ -32,6 +36,16 @@ class Command(Enum):
     NETWORK_ADDRESSES = "network_addresses"
     NETWORK_ROUTES4 = "network_routes4"
     NETWORK_ROUTES6 = "network_routes6"
+    NETWORK_RULES4 = "network_rules4"
+    NETWORK_RULES6 = "network_rules6"
+    NETWORK_LINK_DETAILS = "network_link_details"
+    BRIDGE_PORTS = "bridge_ports"
+    BRIDGE_VLANS = "bridge_vlans"
+    BRIDGE_FDB = "bridge_fdb"
+    NETWORK_NEIGHBORS4 = "network_neighbors4"
+    NETWORK_NEIGHBORS6 = "network_neighbors6"
+    NETWORK_PROXY4 = "network_proxy4"
+    NETWORK_PROXY6 = "network_proxy6"
     LOGIN_SESSIONS = "login_sessions"
     LOGIN_SESSION_LIST = "login_session_list"
     LOGIN_SESSION_SERVICE = "login_session_service"
@@ -40,9 +54,16 @@ class Command(Enum):
     IP6TABLES_SAVE = "ip6tables_save"
     IPTABLES_VERSION = "iptables_version"
     IP6TABLES_VERSION = "ip6tables_version"
+    FIREWALLD_POLICIES = "firewalld_policies"
+    FIREWALLD_ACTIVE_POLICIES = "firewalld_active_policies"
+    FIREWALLD_ACTIVE_ZONES = "firewalld_active_zones"
+    FIREWALLD_DEFAULT_ZONE = "firewalld_default_zone"
     UFW_STATUS = "ufw_status"
     FAIL2BAN_STATUS = "fail2ban_status"
 
+
+FIREWALLD_BUS = ('--system', '--auto-start=no', '--allow-interactive-authorization=no', 'call',
+                 'org.fedoraproject.FirewallD1', '/org/fedoraproject/FirewallD1')
 
 CATALOG = {
     Command.LISTENERS4: ('ss',('-H','-n','-O','-4','-l','-t','-u','-p')),
@@ -52,12 +73,26 @@ CATALOG = {
     Command.IP6TABLES_SAVE: ('ip6tables-save',('-c',)),
     Command.IPTABLES_VERSION: ('iptables',('--version',)),
     Command.IP6TABLES_VERSION: ('ip6tables',('--version',)),
+    Command.FIREWALLD_POLICIES: ('busctl', (*FIREWALLD_BUS, 'org.fedoraproject.FirewallD1.policy', 'getPolicies')),
+    Command.FIREWALLD_ACTIVE_POLICIES: ('busctl', (*FIREWALLD_BUS, 'org.fedoraproject.FirewallD1.policy', 'getActivePolicies')),
+    Command.FIREWALLD_ACTIVE_ZONES: ('busctl', (*FIREWALLD_BUS, 'org.fedoraproject.FirewallD1.zone', 'getActiveZones')),
+    Command.FIREWALLD_DEFAULT_ZONE: ('busctl', (*FIREWALLD_BUS, 'org.fedoraproject.FirewallD1', 'getDefaultZone')),
     Command.UFW_STATUS: ('ufw',('status','verbose')),
     Command.FAIL2BAN_STATUS: ('fail2ban-client',('status',)),
     Command.SOCKET_OWNERS: ("ss", ("-H", "-n", "-O", "-a", "-t", "-u", "-p")),
     Command.NETWORK_ADDRESSES: ("ip", ("-j", "address", "show")),
     Command.NETWORK_ROUTES4: ("ip", ("-j", "-4", "route", "show", "table", "all")),
     Command.NETWORK_ROUTES6: ("ip", ("-j", "-6", "route", "show", "table", "all")),
+    Command.NETWORK_RULES4: ("ip", ("-j", "-4", "rule", "show")),
+    Command.NETWORK_RULES6: ("ip", ("-j", "-6", "rule", "show")),
+    Command.NETWORK_LINK_DETAILS: ("ip", ("-j", "-d", "link", "show")),
+    Command.BRIDGE_PORTS: ("bridge", ("-j", "-d", "link", "show")),
+    Command.BRIDGE_VLANS: ("bridge", ("-j", "vlan", "show")),
+    Command.BRIDGE_FDB: ("bridge", ("-j", "-d", "fdb", "show")),
+    Command.NETWORK_NEIGHBORS4: ("ip", ("-j", "-4", "neigh", "show")),
+    Command.NETWORK_NEIGHBORS6: ("ip", ("-j", "-6", "neigh", "show")),
+    Command.NETWORK_PROXY4: ("ip", ("-j", "-4", "neigh", "show", "proxy")),
+    Command.NETWORK_PROXY6: ("ip", ("-j", "-6", "neigh", "show", "proxy")),
     Command.LOGIN_SESSIONS: ("who", ("--users",)),
     Command.LOGIN_SESSION_LIST: ("loginctl", ("list-sessions", "--no-legend", "--no-pager", "--no-ask-password")),
     Command.LOGIN_SESSION_SERVICE: ("systemctl", ("is-active", "systemd-logind.service", "--no-pager")),
@@ -74,16 +109,25 @@ CATALOG = {
 }
 EVENT_FILTERS = {
     'kernel_warnings': ('--priority=warning', '_TRANSPORT=kernel'),
-    'systemd_events': ('_PID=1', '_COMM=systemd', 'MESSAGE_ID=' + UNIT_START_FAILED,
-                       'MESSAGE_ID=' + SHUTDOWN_REQUEST),
+    'systemd_events': ('_PID=1', '_COMM=systemd',
+                       *('MESSAGE_ID='+value for value in (*SYSTEMD_EVENT_IDS,SHUTDOWN_REQUEST,UNIT_OOM_KILL)),
+                       '+', '_PID=1', '_COMM=systemd', '_UID=0',
+                       *('MESSAGE='+message for message in MANAGER_RELOAD_MESSAGES)),
+    'podman_events': ('_TRANSPORT=journal', '_COMM=podman', 'SYSLOG_IDENTIFIER=podman',
+                      *('_EXE='+path for path in PODMAN_EXECUTABLES), 'PODMAN_TYPE=container',
+                      'PODMAN_EVENT=start', 'PODMAN_EVENT=stop', 'PODMAN_EVENT=restart', 'PODMAN_EVENT=died'),
     'ssh_events': ('_UID=0', '_TRANSPORT=syslog', '_COMM=sshd', '_COMM=sshd-session', '_COMM=sshd-auth'),
     'firewall_events': ('_TRANSPORT=kernel',),
 }
-TOOLS = ("free", "df", "systemctl", "journalctl", "systemd-analyze", "atop", "ss", "who", "loginctl", "ip",
+TOOLS = ("free", "df", "systemctl", "journalctl", "systemd-analyze", "atop", "ss", "who", "loginctl", "ip", "bridge", "busctl", "git", "docker",
          'nft','iptables-save','ip6tables-save','iptables','ip6tables','ufw','fail2ban-client')
 TOOL_PURPOSES = {
     **{name:'Optional: inspect existing local firewall/Fail2ban state with firewall; no changes or probes.'
        for name in ('nft','iptables-save','ip6tables-save','iptables','ip6tables','ufw','fail2ban-client')},
+    "busctl": "Optional: read existing Firewalld zone context with D-Bus activation disabled.",
+    "bridge": "Optional: read local bridge ports, VLAN membership and forwarding entries for firewall simulation.",
+    "docker": "Optional: read recent container lifecycle events from the local Docker engine in Investigate.",
+    "git": "Optional: read tracked paths from existing local etckeeper Git history in Investigate.",
     "ip": "Optional: read numeric local addresses/link state and route tables in network context; no route lookup/probe or configuration write.",
     "loginctl": "Optional: inspect existing local logind sessions in System/status; never starts or controls sessions/services.",
     "who": "Optional: reported terminal login sessions in System/status; no DNS lookup or session control.",
@@ -138,12 +182,19 @@ def trusted_tool(name: str) -> str | None:
     return None
 
 
-def _capture(argv: list[str], timeout: float = 2.0, limit: int = 262144, pass_fds=(), end_when=None, graceful=False, utc=False, invocation_name=None) -> Result:
+def _capture(argv: list[str], timeout: float = 2.0, limit: int = 262144, pass_fds=(), end_when=None, graceful=False, utc=False, invocation_name=None, git_readonly=False) -> Result:
     """Drain both pipes without communicate's unbounded in-memory buffering."""
     if invocation_name is not None and (not isinstance(invocation_name,str) or invocation_name not in {'iptables','ip6tables','iptables-save','ip6tables-save'}):raise ValueError('Invalid invocation name')
     options={'executable':argv[0]} if invocation_name is not None else {}
+    environment = dict(ENVIRONMENT)
+    if utc:
+        environment['TZ'] = 'UTC'
+    if git_readonly:
+        environment.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
+                           GIT_NO_LAZY_FETCH='1', GIT_OPTIONAL_LOCKS='0',
+                           GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='')
     process = subprocess.Popen([invocation_name,*argv[1:]] if invocation_name else argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, shell=False, env={**ENVIRONMENT,"TZ":"UTC"} if utc else ENVIRONMENT,
+                               stderr=subprocess.PIPE, shell=False, env=environment,
                                cwd="/", start_new_session=True, pass_fds=pass_fds,**options)
     output = bytearray()
     errors = bytearray()
@@ -195,6 +246,139 @@ def _capture(argv: list[str], timeout: float = 2.0, limit: int = 262144, pass_fd
 
 
 class CommandRunner:
+    def read_proxy_settings(self, interfaces):
+        """Read a fixed set of bounded per-link and global network sysctls."""
+        import json
+
+        from .linux import LinuxSources
+
+        if (not isinstance(interfaces, (list, tuple)) or len(interfaces) > 64
+                or any(not isinstance(name, str) or name in ('.', '..', 'all', 'default')
+                       or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,15}', name) for name in interfaces)):
+            raise ValueError('Invalid proxy settings interface list.')
+        reader = LinuxSources()
+        settings = {}
+        for family, global_keys, interface_keys in (
+            ('ipv4', ('proxy_arp', 'proxy_arp_pvlan'), ('forwarding', 'medium_id')),
+            ('ipv6', ('proxy_ndp',), ('forwarding', 'disable_ipv6')),
+        ):
+            links = {}
+            for interface in ('all', *interfaces):
+                values = {}
+                keys = global_keys if interface == 'all' else (*global_keys, *interface_keys)
+                for key in keys:
+                    try:
+                        raw = reader.read(f'/proc/sys/net/{family}/conf/{interface}/{key}', 32).strip()
+                        value = int(raw)
+                    except (OSError, ValueError):
+                        continue
+                    if key == 'medium_id' or value in (0, 1):
+                        values[key] = value
+                if values:
+                    links[interface] = values
+            if links:
+                settings[family] = links
+        return Result('completed', json.dumps(settings), 0) if settings else Result('unavailable')
+
+    def read_firewall_history(self, since_us, until_us, *, boot_id=None, system=False):
+        from .firewall_changes import HISTORY_GREP, MAX_RECORDS
+        from .journal import BOOT_ID
+
+        validate_window(since_us, until_us)
+        if (since_us is None or until_us is None or type(system) is not bool
+                or (boot_id is not None and (not isinstance(boot_id, str) or not BOOT_ID.fullmatch(boot_id)))):
+            raise ValueError('Invalid bounded firewall history request')
+        executable = trusted_tool('journalctl')
+        if executable is None:
+            return Result('missing')
+        arguments = [executable, *(['--system'] if system else []), '--quiet', '--no-pager',
+                     '--output=json', JOURNAL_OUTPUT_FIELDS, f'--lines={MAX_RECORDS+1}',
+                     '--grep='+HISTORY_GREP]
+        if boot_id is not None:
+            arguments.append('--boot='+boot_id)
+        for label, value in (('since', since_us), ('until', until_us)):
+            arguments.append(f'--{label}=@{value//1000000}.{value%1000000:06d}')
+        try:
+            return _capture(arguments, timeout=1)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Result('unavailable')
+
+    def read_kernel_history(self, boot_id, until_us, *, system=False):
+        from .kernel_history import KERNEL_HISTORY_GREP, MAX_RECORDS
+        from .journal import BOOT_ID
+
+        validate_window(until_us=until_us)
+        if (not isinstance(boot_id, str) or not BOOT_ID.fullmatch(boot_id)
+                or until_us is None or type(system) is not bool):
+            raise ValueError('Invalid bounded kernel history request')
+        executable = trusted_tool('journalctl')
+        if executable is None:
+            return Result('missing')
+        until = f'@{until_us // 1000000}.{until_us % 1000000:06d}'
+        try:
+            return _capture([executable, *(['--system'] if system else []), '--no-pager', '--quiet',
+                             '--output=json', JOURNAL_OUTPUT_FIELDS, f'--lines={MAX_RECORDS+1}',
+                             '--boot='+boot_id, '--until='+until, '--grep='+KERNEL_HISTORY_GREP,
+                             '_TRANSPORT=kernel'], timeout=1)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Result('unavailable')
+
+    def read_podman_events(self, since_us, until_us, *, boot_id=None, system=False):
+        return self.read_journal_window(since_us, until_us, boot_id=boot_id,
+                                        query='podman_events', system=system)
+
+    def read_docker_events(self, since_us, until_us):
+        validate_window(since_us, until_us)
+        if since_us is None or until_us is None:
+            raise ValueError('Docker history requires both time boundaries')
+        until_us = min(until_us, time.time_ns() // 1000)
+        if until_us < since_us:
+            return Result('completed', '', 0)
+        try:
+            endpoint = Path('/run/docker.sock')
+            meta = endpoint.lstat()
+            if not stat.S_ISSOCK(meta.st_mode) or meta.st_uid != 0:
+                return Result('unsupported_socket')
+            executable = trusted_tool('docker')
+            if executable is None:
+                return Result('missing')
+            template = ('{"Type":{{json .Type}},"Action":{{json .Action}},'
+                        '"ID":{{json .Actor.ID}},"Name":{{json (index .Actor.Attributes "name")}},'
+                        '"TimeNano":{{.TimeNano}}}')
+            since = f'{since_us // 1000000}.{since_us % 1000000:06d}'
+            until = f'{until_us // 1000000}.{until_us % 1000000:06d}'
+            return _capture([executable, '--config=/dev/null', '--host=unix:///run/docker.sock',
+                             'events', '--since='+since, '--until='+until, '--filter=type=container',
+                             '--filter=scope=local', '--filter=event=start', '--filter=event=stop',
+                             '--filter=event=restart', '--filter=event=die', '--format='+template],
+                            timeout=1.5)
+        except FileNotFoundError:
+            return Result('missing_socket')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Result('unavailable')
+
+    def read_etckeeper_history(self):
+        """Read object history from the fixed system-owned /etc repository."""
+        paths = [Path('/etc'), Path('/etc/.git'), Path('/etc/etckeeper'),
+                 Path('/etc/etckeeper/etckeeper.conf')]
+        try:
+            for path in paths:
+                meta = path.lstat()
+                expected = stat.S_ISREG if path == paths[-1] else stat.S_ISDIR
+                if not expected(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
+                    return Result('unsupported_repository')
+            executable = trusted_tool('git')
+            if executable is None:
+                return Result('missing')
+            return _capture([executable, '--no-pager', '--git-dir=/etc/.git',
+                '-c', 'safe.directory=/etc/.git', '-c', 'core.hooksPath=/dev/null',
+                'log', '--first-parent', '--diff-merges=first-parent', '--name-status', '-z',
+                '--no-renames', '--no-ext-diff', '--no-textconv', '--no-notes', '--no-show-signature',
+                '--no-color', '--max-count=65', '--format=format:%x00%x1e%H%x00%ct%x00%P%x00', 'HEAD', '--'],
+                timeout=1, git_readonly=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Result('unavailable')
+
     def read_system_resources(self,kind,sample_seconds):
         import math
         if (not isinstance(kind,str) or kind not in {'processes','filesystems'} or type(sample_seconds) not in {int,float}
@@ -213,21 +397,24 @@ class CommandRunner:
                 '--property='+','.join(SERVICE_PROPERTIES),'--',unit],utc=True)
         except (OSError,ValueError,UnicodeError,subprocess.SubprocessError): return Result('unavailable')
 
-    def read_service_journal(self, unit, *, since_us=None, until_us=None):
+    def read_service_journal(self, unit, *, since_us=None, until_us=None, boot_id=None):
         validate_service_unit(unit)
         validate_window(since_us,until_us)
         if (since_us is None)!=(until_us is None):
             raise ValueError('Service period requires both time boundaries')
-        scope=['--boot=0'] if since_us is None else [
+        if boot_id is not None and (not isinstance(boot_id,str) or not re.fullmatch(r'[0-9a-f]{32}',boot_id)):
+            raise ValueError('Invalid service journal boot filter')
+        scope=['--boot='+boot_id] if boot_id is not None else ['--boot=0'] if since_us is None else []
+        if since_us is not None:
+            scope.extend(
             f'--{label}=@{value//1000000}.{value%1000000:06d}'
-            for label,value in (('since',since_us),('until',until_us))
-        ]
+            for label,value in (('since',since_us),('until',until_us)))
         executable=trusted_tool('journalctl')
         if executable is None: return Result('missing')
         try:
             return _capture([executable,'--system',*scope,'--unit='+unit,'--lines=201',
                 '--output=json','--no-pager','--quiet',
-                '--output-fields=MESSAGE,MESSAGE_ID,_TRANSPORT,_PID,_COMM,_UID,PRIORITY,_BOOT_ID,_SYSTEMD_UNIT,UNIT,OBJECT_SYSTEMD_UNIT,COREDUMP_UNIT,_SYSTEMD_INVOCATION_ID,INVOCATION_ID,JOB_RESULT'],utc=True)
+                JOURNAL_OUTPUT_FIELDS],utc=True)
         except (OSError,ValueError,UnicodeError,subprocess.SubprocessError): return Result('unavailable')
 
     def read_atop(self, date: str, start: int, end: int) -> Result:
@@ -255,6 +442,10 @@ class CommandRunner:
             profile = ['extended'] if extended else []
             return _capture([sys.executable, '-I', '-B', helper, executable, str(descriptor), *window, *profile],
                             pass_fds=(descriptor,), end_when=lambda output: window_boundary(output, end, extended=extended))
+        except FileNotFoundError:
+            return Result("recording_missing")
+        except PermissionError:
+            return Result("permission_denied")
         except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
             return Result("unavailable")
         finally:
@@ -289,7 +480,7 @@ class CommandRunner:
         executable=trusted_tool('journalctl')
         if executable is None: return Result('missing')
         arguments=['--lines=501','--output=json','--no-pager','--quiet',
-                   '--output-fields=MESSAGE,MESSAGE_ID,_TRANSPORT,_PID,_COMM,_UID,PRIORITY,_BOOT_ID']
+                   JOURNAL_OUTPUT_FIELDS]
         if boot_id is not None: arguments.append('--boot='+boot_id)
         for label,value in (('since',since_us),('until',until_us)):
             if value is not None: arguments.append(f'--{label}=@{value//1000000}.{value%1000000:06d}')
@@ -330,7 +521,7 @@ class CommandRunner:
         executable=trusted_tool('journalctl')
         if executable is None:return Result('missing')
         arguments=['--lines=+200','--output=json','--no-pager','--quiet',
-            '--output-fields=MESSAGE,MESSAGE_ID,_TRANSPORT,_PID,_COMM,_UID,PRIORITY,_BOOT_ID']
+            JOURNAL_OUTPUT_FIELDS]
         if system:arguments.insert(0,'--system')
         if boot_id is not None:arguments.append('--boot='+boot_id)
         if cursor is not None:arguments.append('--after-cursor='+cursor)
@@ -359,7 +550,7 @@ class CommandRunner:
         executable=trusted_tool('journalctl')
         if executable is None:return Result('missing')
         args=['--unit=fail2ban.service','--lines=201','--output=json','--no-pager','--quiet',
-            '--output-fields=MESSAGE,MESSAGE_ID,_BOOT_ID,_UID,_PID,_COMM,_TRANSPORT,PRIORITY,_SYSTEMD_UNIT,UNIT']
+            JOURNAL_OUTPUT_FIELDS]
         if system:args.insert(0,'--system')
         if boot_id is not None:args.append('--boot='+boot_id)
         for label,value in (('since',since_us),('until',until_us)):
@@ -392,11 +583,8 @@ class CommandRunner:
         if executable is None:
             return Result("missing")
         arguments = ["--boot=" + boot_id, "--lines=501", "--output=json", "--no-pager", "--quiet",
-                     "--output-fields=MESSAGE,MESSAGE_ID,_TRANSPORT,_PID,_COMM"]
+                     JOURNAL_OUTPUT_FIELDS]
         if query is not None:
-            arguments[-1] += ",PRIORITY"
-            if query == 'ssh_events':
-                arguments[-1] += ',_UID'
             arguments.extend(EVENT_FILTERS[query])
         if since_us is not None:
             arguments.append(f"--since=@{since_us // 1000000}.{since_us % 1000000:06d}")
@@ -408,6 +596,22 @@ class CommandRunner:
             return _capture([executable, *arguments])
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
             return Result("unavailable")
+
+    def read_firewalld_settings(self, kind, name):
+        methods = {'zone': ('org.fedoraproject.FirewallD1.zone', 'getRichRules'),
+                   'policy': ('org.fedoraproject.FirewallD1.policy', 'getPolicySettings'),
+                   'service': ('org.fedoraproject.FirewallD1', 'getServiceSettings2')}
+        if kind not in methods or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}', name):
+            raise ValueError('Unsupported Firewalld object')
+        executable = trusted_tool('busctl')
+        if executable is None:
+            return Result('missing')
+        interface, method = methods[kind]
+        try:
+            return _capture([executable, *FIREWALLD_BUS, interface,
+                             method, 's', name])
+        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+            return Result('unavailable')
 
     def available(self, name: str) -> bool:
         return trusted_tool(name) is not None

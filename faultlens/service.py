@@ -35,11 +35,11 @@ def properties(text, unit):
     return values
 
 
-def records(text, unit, *, since_us=None, until_us=None):
+def records(text, unit, *, since_us=None, until_us=None, boot_id=None):
     if len(text.encode('utf-8'))>journal.MAX_BYTES: raise ValueError('Service journal size limit')
-    rows={}
     boot_lines={}
     count=0
+    first_line=None
     for line in text.splitlines():
         if not line.strip(): continue
         count+=1
@@ -47,36 +47,46 @@ def records(text, unit, *, since_us=None, until_us=None):
         item=json.loads(line,object_pairs_hook=journal.unique_object,parse_constant=journal.reject_constant)
         journal.bounded_structure(item)
         if not isinstance(item,dict) or not any(item.get(key)==unit for key in
-                ('_SYSTEMD_UNIT','UNIT','OBJECT_SYSTEMD_UNIT','COREDUMP_UNIT')):
+                journal.SYSTEMD_UNIT_FIELDS):
             raise ValueError('Journal record belongs to another service')
         boot=item.get('_BOOT_ID')
         if not isinstance(boot,str) or not journal.BOOT_ID.fullmatch(boot):
             raise ValueError('Invalid service journal boot identity')
+        if boot_id is not None and boot!=boot_id:
+            raise ValueError('Service journal record outside selected boot')
         if since_us is None and boot_lines and boot not in boot_lines:
             raise ValueError('Unexpected service journal boot')
+        if count==1: first_line=(boot,line)
         boot_lines.setdefault(boot,[]).append(line)
-        cursor=item.get('__CURSOR')
-        if isinstance(cursor,str):
-            if cursor in rows: raise ValueError('Duplicate service journal cursor')
-            rows[cursor]=item
-    parsed=[]
+    groups=[]
+    cursors=set()
     unsupported=0
     for boot,lines in boot_lines.items():
         entries,_,missing=journal.entries('\n'.join(lines),boot)
-        parsed.extend(entries)
+        for entry in entries:
+            if entry.cursor is None:
+                continue
+            if entry.cursor in cursors:
+                raise ValueError('Duplicate service journal cursor')
+            cursors.add(entry.cursor)
         unsupported+=missing
-    if since_us is not None:
-        if any(not since_us<=item.realtime_us<=until_us for item in parsed):
-            raise ValueError('Service journal record outside selected period')
-        parsed.sort(key=lambda item:item.realtime_us)
-    retained=[]
-    for item in parsed[-200:]:
-        record=journal.evidence_record(item)
-        original=rows.get(item.cursor,{})
-        record['unit_metadata']={key:original[key] for key in ('_SYSTEMD_UNIT','UNIT','OBJECT_SYSTEMD_UNIT',
-            'COREDUMP_UNIT','_SYSTEMD_INVOCATION_ID','INVOCATION_ID','JOB_RESULT') if key in original}
-        retained.append(record)
-    return retained,len(parsed)>200,unsupported
+        if since_us is not None:
+            if any(not since_us<=item.realtime_us<=until_us for item in entries):
+                raise ValueError('Service journal record outside selected period')
+            # journalctl returns one extra record at the start of the native tail.
+            # Remove it after validation, before ordering records for display.
+            if count>200 and boot==first_line[0]:
+                sentinel,=journal.entries(first_line[1],boot)[0]
+                entries.remove(sentinel)
+        if entries: groups.append(entries)
+    # Wall time helps place separate boots. Within each boot only monotonic
+    # timestamps determine order, with native input order retained for ties.
+    groups.sort(key=lambda group:min(item.realtime_us for item in group))
+    parsed=[item for group in groups for item in group]
+    retained=[journal.evidence_record(entry) for entry in parsed[-200:]]
+    for record in retained:
+        record.setdefault('unit_metadata',{})
+    return retained,count>200,unsupported
 
 
 def explain(unit, retained):
@@ -119,12 +129,15 @@ def explain(unit, retained):
     return result
 
 
-def collect(unit, runner=None, *, since_us=None, until_us=None):
+def collect(unit, runner=None, *, since_us=None, until_us=None, boot_id=None):
     validate_service_unit(unit)
     journal.validate_window(since_us,until_us)
     if (since_us is None)!=(until_us is None):
         raise ValueError('Service period requires both time boundaries')
+    if boot_id is not None and (not isinstance(boot_id,str) or not journal.BOOT_ID.fullmatch(boot_id)):
+        raise ValueError('Invalid service journal boot filter')
     period={} if since_us is None else dict(since_us=since_us,until_us=until_us)
+    if boot_id is not None: period['boot_id']=boot_id
     runner=runner or CommandRunner()
     data=report('service',[])
     data.update(unit=unit,state='unavailable',root_cause='Unknown',limitations=list(LIMITS))
@@ -191,12 +204,21 @@ def view(data):
                 observed+=' Last reported main-process exit status: '+values['ExecMainStatus']+'.'
     scope=data.get('journal_scope',{})
     from .investigation import utc
-    window='Current boot'
+    window='Selected boot' if scope.get('boot_id') else 'Current boot'
     if 'since_us' in scope:
         window=utc(scope['since_us'])+' through '+utc(scope['until_us'])+' (inclusive)'
+    if scope.get('boot_id'): window+=' | Boot '+scope['boot_id']
     if logs['state']!='available': coverage='Service logs unavailable (journalctl): '+source_failure(logs)
     elif not logs['records']: coverage='No retained service records returned. Access and completeness are unverified; this does not rule out a failure.'
-    else: coverage=str(len(logs['records']))+' retained unit records; complete history and invocation association are unverified.'
+    else: coverage=str(len(logs['records']))+' retained unit records. Complete history and invocation association are unverified.'
+    if 'since_us' in scope and logs['records']:
+        coverage+=' Records are grouped by boot and ordered by monotonic time within each boot. Order between boots is approximate.'
+        references=[row['reference'] for row in logs['records']]
+        neighbors=[(a,b) for a,b in zip(references,references[1:]) if a['boot_id']==b['boot_id']]
+        if any(a['monotonic_us']==b['monotonic_us'] for a,b in neighbors):
+            coverage+=' Equal monotonic timestamps keep source order.'
+        if any(a['realtime_us']>b['realtime_us'] and a['monotonic_us']<b['monotonic_us'] for a,b in neighbors):
+            coverage+=' Receipt clock moved backward within a boot. Display follows monotonic order.'
     if logs['record_limit_reached']: coverage+=' Earlier records were omitted by the 200-record cap.'
     detail={'Observed':observed,'Description (not an error message)':values.get('Description','Unavailable'),
             'Main-process report':termination(status),

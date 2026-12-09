@@ -69,7 +69,7 @@ def page_table(page,data,settings):
             Entry((SETTING_NAMES[key],('On' if getattr(settings,key) else 'Off') if type(getattr(settings,key)) is bool
                    else setting_value(settings,key),PURPOSES[key]),key,{'What it means':PURPOSES[key]},'setting') for key in SETTING_KEYS]
     if page==5 and (data is not None and data.get('command')=='investigate' or data is None and settings.investigation_mode):
-        return ('Question / evidence','Time / state','Observed evidence / scope','Next step'),workflow_entries(data,settings)
+        return ('Question / evidence','Assessment / coverage','Observation / scope','Next step'),workflow_entries(data,settings)
     if page==3:return ('Signal / evidence','State','Retained scope','Next step'),security_entries(data,settings)
     if data is None: return ('Item','Value','Status'),[collection_entry(page)]
     if page in {0,1,2}:
@@ -85,12 +85,11 @@ def page_table(page,data,settings):
         return ('Reported event / source','Retained UTC','Boot / end UTC','Recorded message / state','Next step'),history_entries(data)
     if page==5:
         entries=[]
-        for representative,count,source in finding_groups(data):
-            members=_group_members(data,representative,source)
+        for representative,members,source in finding_groups(data,include_members=True):
             entries.append(Entry((representative['title'],representative['confidence'],source,
-                                  str(count)+' matched reports; not distinct incidents'),members,None,'finding_group'))
+                                  str(len(members))+' matched reports; not distinct incidents'),members,None,'finding_group'))
         entries=investigation_entries(data)+entries
-        entries.append(Entry(('Selected boot chronology',data.get('state','unknown'),'Main retained tail',
+        entries.append(Entry(('Selected boot chronology','Evidence '+data.get('state','unknown'),'Main retained tail',
             str(data.get('records_examined',0))+' records; not a complete boot'),data,None,'timeline'))
         entries.extend(source_entries(data))
         return ('Finding / evidence','Time / confidence','Recorded message / source','Next step'),entries
@@ -98,33 +97,61 @@ def page_table(page,data,settings):
     return ('Evidence / finding','Time / state','Observed evidence','Next step'),evidence(None,data)
 
 
-def _group_members(data,representative,source):
-    if source=='main': values=data.get('findings',[])
-    elif source.startswith('event_search.'):
-        query=source.removeprefix('event_search.')
-        values=next((v['findings'] for v in data['event_search']['queries'] if v['query']==query),[])
-    else: values=data[source]['findings']
-    return [item for item in values if (item['rule_id'],item['confidence'],item['severity'])==
-            (representative['rule_id'],representative['confidence'],representative['severity'])]
-
-
 def source_table(entry,data):
+    if entry.kind=='firewall_simulation':
+        from .firewall_simulation import table
+        return table(entry.original)
     if entry.kind=='port_services':
         return 'Sequential reported service associations',('Reported unit','Association','Next step'),[
             Entry((unit,'Current PID/cgroup; observation-time membership unverified','Open service status/logs'),{'unit':unit},kind='service') for unit in entry.original['rows']]
-    if entry.kind in {'ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources'}:
+    if entry.kind in {'ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','ports_rule_order'}:
         from .port_presentation import table
         return table(entry.kind,entry.original,entry.navigation)
-    if entry.kind in {'firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources'}:
+    if entry.kind in {'firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','firewall_firewalld','firewall_firewalld_policies','firewall_firewalld_rich'}:
         from .firewall_presentation import table
         return table(entry.kind,entry.original,entry.navigation)
     if entry.kind in {'ssh_report','ssh_users','ssh_peers','ssh_timeline'}:
         from .ssh_presentation import table
         return table(entry.kind,entry.original)
+    if entry.kind=='system_changes':
+        from .system_changes import detail
+        changes=entry.original
+        rows=[Entry((row['component'],row['change'],row.get('completion',''),row['assessment']),row,detail(row),
+                    'system_change_record' if row['boot_id'] or row.get('failure') or row.get('journal_references') else '')
+              for row in changes['rows']]
+        coverage=[path+' | '+state for path,state in {**changes['journal_coverage'], **changes['package_coverage'],
+                                                        **changes.get('configuration_coverage',{}), **changes.get('container_coverage',{}), **changes.get('kernel_coverage',{}), **changes.get('firewall_coverage',{})}.items()]
+        if changes['row_limit_reached']:
+            coverage.append('System change display limit reached.')
+        rows.append(Entry(('Coverage','Review limits','','Open'),changes,{'Evidence limits':coverage+changes['limits']}))
+        return 'System changes',('Component','Change','Reported result','Incident relationship'),rows
+    if entry.kind == 'investigation_details':
+        from .tui_model import Settings
+        return ('All investigation evidence', ('Evidence', 'Assessment', 'Observation', 'Next step'),
+                workflow_entries(entry.original, Settings(), actions=False, expanded=True))
+    if entry.kind=='root_cause_overview':
+        from .root_cause import detail
+        overview=entry.original
+        rows=[]
+        for case in overview['cases']:
+            component=case['component'] or 'Unknown component'
+            rows.extend(Entry((component,candidate['title'],candidate['assessment']),
+                             candidate,detail(case,candidate),'root_cause_hypothesis', navigation={'case': case})
+                        for candidate in case['hypotheses'])
+            outcome=case['recovery']
+            if outcome:
+                label='Start reported' if outcome['status']=='start_observed' else 'Recovery uncertain'
+                rows.append(Entry((component,'Service recovery outcome',label),outcome,
+                                  {'What it means':outcome['reason']},'root_cause_hypothesis'))
+        gaps=overview['source_gaps']+overview['limitations']
+        if overview['case_limit_reached']: gaps=gaps+['The overview was capped. Additional findings remain in source views.']
+        if not rows: gaps=['Insufficient retained evidence to compare explanations.']+gaps
+        rows.append(Entry(('Coverage','Review limits','Open'),overview,{'Evidence limits':gaps}))
+        return 'Root cause overview',('Component','Explanation','Assessment'),rows
     source=entry.original
     if entry.kind=='retained_report':
         from .tui_model import Settings
-        if source['command']=='investigate':return 'Retained inquiry — original snapshot',('Question / evidence','Time / state','Observed evidence','Next step'),workflow_entries(source,Settings(),actions=False)
+        if source['command']=='investigate':return 'Retained inquiry — original snapshot',('Question / evidence','Assessment / coverage','Observation / scope','Next step'),workflow_entries(source,Settings(),actions=False)
         page={'status':0,'health':1,'check':1,'network':2,'security':2,'incidents':4,'history':4,'diagnose':5}[source['command']]
         columns,rows=page_table(page,source,Settings())
         return 'Retained report — original snapshot',columns,rows
@@ -263,15 +290,21 @@ def detail_text(detail):
 def investigation_entries(data):
     from .investigation import story,examples,finding_detail,excerpt,utc,unclassified_records
     view=story(data)
-    answer=Entry(('Investigation answer',data.get('state','unknown'),view['answer'],'Enter for next steps'),data,
+    answer=Entry(('Investigation answer','Cause '+data.get('root_cause','Unknown').lower(),view['answer'],'Enter for next steps'),data,
         {'Observed':view['answer'],'What you can do':[view['next']],
          'Selected evidence':view['scope'],'Cause':view['cause'],'Last evidence':view['ending'],
          'Missing coverage':view['gaps']})
     rows=[]
     for finding,count,source in examples(data):
         detail=finding_detail(data,finding)
-        rows.append(Entry((finding['title'],detail['Recorded evidence'][0].split(' | ',1)[0],
-            detail['Recorded evidence'][0].split(' | ',1)[-1],str(count)+' reports; Enter explains'),
+        recovery=finding.get('service_recovery')
+        title=finding['title']
+        next_step=str(count)+' reports; Enter explains'
+        if recovery:
+            title=recovery['unit']+' | '+title
+            next_step='Start reported. Recovery unverified.' if recovery['status']=='start_observed' else 'Recovery uncertain. Open evidence.'
+        rows.append(Entry((title,detail['Recorded evidence'][0].split(' | ',1)[0],
+            detail['Recorded evidence'][0].split(' | ',1)[-1],next_step),
             finding,detail,'finding'))
     for record in unclassified_records(data):
         rows.append(Entry(('Unclassified warning/event',utc(record['reference'].get('realtime_us')),
@@ -300,7 +333,7 @@ def setting_value(settings,key):
     return str(getattr(settings,key) or 'Not selected')
 
 
-def workflow_entries(data,settings,*,actions=True):
+def workflow_entries(data,settings,*,actions=True,expanded=False):
     from dataclasses import replace
     from .tui_model import Settings
     from .workflows import story
@@ -313,10 +346,31 @@ def workflow_entries(data,settings,*,actions=True):
         rows.append(Entry(('Boot filter (optional)',settings.boot_selector or 'None','Clear for all accessible boots','Enter edits filter; no extra access'),'boot_selector',None,'setting'))
     if data is None:return rows+[replace(collection_entry(5),cells=('Collection','Not collected','Choose a question','No conclusion yet'))]
     view=story(data)
-    rows.append(Entry(('Investigation answer',data['state'],view['answer'],view['next']),data,
+    inquiry_actions, rows = rows, []
+    coverage = {'available': 'Read', 'partial': 'Partial evidence', 'unavailable': 'Evidence unavailable'}[data['state']]
+    rows.append(Entry(('Investigation answer',coverage,view['assessment'],'Open summary and scope'),data,
         {'What it means':view['answer'],'Scope':view['scope'],'What you can do':[view['next']],
          'Evidence limits':data['limitations']+view['gaps']}))
+    from .root_cause import detail as hypothesis_detail, first_check
+    if selected := first_check(data):
+        case, candidate = selected
+        rows.append(Entry(('First check', candidate['assessment'], case['component'] or case['event'],
+                           candidate['next_step']), candidate, hypothesis_detail(case, candidate),
+                          'root_cause_hypothesis', context=data, navigation={'case': case}))
+    if 'root_cause_overview' in data:
+        overview=data['root_cause_overview']
+        count=len(overview['cases'])
+        rows.append(Entry(('Root cause overview','Cause unknown',
+            f'{count} scoped cases' if count else 'Insufficient evidence',
+            'Compare explanations and original evidence'),overview,kind='root_cause_overview',context=data))
+    if 'system_changes' in data:
+        changes=data['system_changes']
+        count=len(changes['rows'])
+        rows.append(Entry(('System changes',f'{count} retained' if count else 'No changes retained',
+                          'Package, service, configuration and container history','Review changes and incident links'),
+                          changes,kind='system_changes',context=data))
     measured=[]
+    detail_start = len(rows)
     for name,source in data['current'].items():
         page=1 if name=='health' else 2
         for row in page_table(page,source,Settings())[1]:
@@ -324,6 +378,11 @@ def workflow_entries(data,settings,*,actions=True):
             (rows if row.cells[2] in {'Critical','Review'} else measured).append(current)
     for child in data['investigations']:
         for row in investigation_entries(child):rows.append(replace(row,context=child))
+        if child.get('atop',{}).get('state') in {'available','partial','unavailable'}:
+            recording=child['atop']
+            rows.append(Entry(('Recorded resources',recording['state'].capitalize(),
+                str(len(recording['samples']))+' retained Atop samples','Open recording and coverage'),
+                recording,None,'atop',child))
         rows.append(Entry(('More evidence for this source',child['state'],str(child['records_examined'])+' retained tail records',
                           'Enter for all groups, source coverage and boot-local chronology'),child,None,'scope_details',child))
     rows.extend(measured)
@@ -332,9 +391,21 @@ def workflow_entries(data,settings,*,actions=True):
             'Interpretation cap reached','Open raw originals; no fault assessment for these partitions'),
             data['uninterpreted_records'],None,'raw'))
     for name,source in data['query_coverage'].items():
-        rows.append(Entry(('Query coverage: '+name,source['state'],str(source['records_retained'])+' retained records',
+        rows.append(Entry(('Source coverage: '+name,source['state'].capitalize(),str(source['records_retained'])+' retained records',
             'Limit reached; evidence incomplete' if source['record_limit_reached'] else source['parse_state']),source,
             {'What it means':'Per-query global cap across boots; readable empty, invalid and unavailable results remain distinct.','Observed':source}))
     for key in ('pstore','pstore_archive','atop'):
         if key in data:rows.append(Entry((key,data[key]['state'],'Independent optional evidence','Enter inspects retained source'),data[key],None,key))
-    return rows
+    if expanded:
+        return rows + inquiry_actions
+
+    # Keep decisions and original findings easy to reach. Full evidence has its own view.
+    all_details = rows[detail_start:]
+    important = [row for row in all_details if row.kind == 'finding'
+                 or row.cells[2] in ('Current snapshot: Critical', 'Current snapshot: Review')]
+    recordings = [row for row in all_details if row.kind == 'atop']
+    visible = rows[:detail_start] + important[:4] + recordings
+    visible.append(Entry(('All evidence and coverage', 'Open details',
+                          'Findings, timeline, measurements and source limits', 'Enter opens all retained evidence'),
+                         data, kind='investigation_details'))
+    return visible + inquiry_actions

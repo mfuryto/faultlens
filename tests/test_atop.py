@@ -202,6 +202,13 @@ class RecordingBoundaryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 CommandRunner().read_atop('20260101', start, end)
 
+    def test_native_reader_distinguishes_missing_recording_from_denied_access(self):
+        with patch('faultlens.commands.trusted_tool',return_value='/usr/bin/atop'),patch('faultlens.commands._capture') as capture:
+            for error,state in ((FileNotFoundError,'recording_missing'),(PermissionError,'permission_denied')):
+                with self.subTest(state=state),patch('faultlens.recordings.open_recording',side_effect=error):
+                    self.assertEqual(state,CommandRunner().read_atop('20260101',EPOCH,EPOCH+60).state)
+            capture.assert_not_called()
+
     def test_capture_closes_pipes_even_if_cleanup_fails(self):
         for failure in ('signal', 'reap'):
             child = subprocess.Popen([sys.executable, '-c', 'print("synthetic")'],
@@ -268,3 +275,17 @@ helper.main(['/usr/bin/atop',sys.argv[2],'20260101000000','20260101000100'])
         self.assertEqual('UTC', value['tz'])
         self.assertEqual('/nonexistent', value['home'])
         self.assertEqual(parent_limit, resource.getrlimit(resource.RLIMIT_AS))
+
+
+class RecordedCPUComparisonTests(unittest.TestCase):
+    def test_comparison_uses_six_contiguous_nonreset_intervals(self):
+        from faultlens.recording_presentation import cpu_comparison
+
+        samples = [{'interval_s': 10, 'timestamp_s': index * 10, 'since_boot': False,
+                    'recorded_hostname': 'fixture', 'cpu_execution_percent': 5 if index < 6 else 80}
+                   for index in range(7)]
+        report = {'samples': samples, 'correlations': [{'sample_index': 6}]}
+        self.assertIn('80% in the latest overlapping interval', cpu_comparison(report))
+        self.assertIn('was 5%', cpu_comparison(report))
+        samples[4]['since_boot'] = True
+        self.assertIn('preceding intervals contain a gap, reset', cpu_comparison(report))

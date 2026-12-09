@@ -214,6 +214,33 @@ def finding_view(item):
         meaning='A supported kernel counter increased. Legitimate load, resource limits and network settings can produce this; it is not a confirmed attack or outage.'
     if meaning is None:
         meaning=item['observation']+' The source report does not establish the underlying cause.'
+    association=item.get('oom_association')
+    if association:
+        service='Service '+association['service_status']
+        if association['unit']: service+=' ('+association['unit']+')'
+        invocation='Invocation '+association['invocation_status']
+        if association['invocation_id']: invocation+=' ('+association['invocation_id']+')'
+        meaning+=' '+service+'. '+invocation+'. '+association['reason']
+    storage=item.get('storage_association')
+    device=storage['device'] if storage else item.get('storage_device')
+    if device and (device['name'] or device['block_id']):
+        parts=[value for value in (device['name'],device['block_id']) if value]
+        meaning+=' Reported device: '+' / '.join(parts)+'.'
+    if storage:
+        meaning+=' Storage association: '+storage['status']+'. '+storage['reason']
+    recovery=item.get('service_recovery')
+    if recovery:
+        meaning+=' Service: '+recovery['unit']+'. '
+        meaning+=('Restart scheduled. ' if recovery['restart_status']=='scheduled' else 'No restart schedule was retained. ')
+        if recovery['start_attempt_observed']: meaning+=' A start attempt was reported. '
+        meaning+=recovery['reason']
+    elif rule in {'systemd.start_job_failed','systemd.service_failed'}:
+        meaning+=' Service recovery is unknown for this report.'
+    network=item.get('network_service_association')
+    if network:
+        meaning+=' Network pressure association: '+network['status']+'. '+network['reason']
+    elif rule in {'systemd.start_job_failed','systemd.service_failed'}:
+        meaning+=' Network pressure association is unknown for this report.'
     steps=list(item['recommendations'])
     command=FINDING_COMMANDS.get(rule)
     if command is None and rule.startswith('network.'): command=FINDING_COMMANDS['network.']
@@ -224,9 +251,10 @@ def finding_view(item):
         'Technical details':item}
 
 
-def finding_groups(data):
+def finding_groups(data, *, include_members=False):
     """Use only normalized finding locations, never arbitrary original message objects."""
     groups={}
+    seen=set()
     sources=[('main',data.get('findings',[]))]
     for key in ('security_analysis','ssh_analysis','firewall_analysis'):
         sources.append((key,data.get(key,{}).get('findings',[])))
@@ -235,9 +263,25 @@ def finding_groups(data):
     for source,values in sources:
         for item in values:
             identity=(source,item['rule_id'],item['confidence'],item['severity'])
-            if identity not in groups: groups[identity]=[item,0,source]
-            groups[identity][1]+=1
-    return list(groups.values())
+            recovery=item.get('service_recovery')
+            if recovery:
+                identity+=recovery['unit'],recovery['status'],recovery['restart_status']
+            network=item.get('network_service_association')
+            if network:
+                identity+=network['unit'],network['status']
+            references=item.get('evidence',[])
+            if len(references)==1:
+                ref=references[0]
+                cursor=ref.get('cursor_sha256')
+                if (ref.get('source')=='systemd-journal' and ref.get('boot_id')
+                        and isinstance(cursor,str) and re.fullmatch(r'[0-9a-f]{64}',cursor)):
+                    record=(item['rule_id'],ref['boot_id'],cursor)
+                    if record in seen: continue
+                    seen.add(record)
+            if identity not in groups: groups[identity]=[item,[],source]
+            groups[identity][1].append(item)
+    return [(item,members if include_members else len(members),source)
+            for item,members,source in groups.values()]
 
 
 def boot_summary_label(item):
@@ -371,6 +415,7 @@ def guide(data):
     if 'atop' in data:
         atop=data['atop']
         if atop['state']=='not_requested': meaning.append('Historical resource replay was not requested.')
+        elif atop['state']=='partial': meaning.append(str(len(atop['samples']))+' recorded resource samples were read with partial date coverage.')
         elif atop['state']!='available': meaning.append('The requested recording could not provide usable measurements; check the date, access and replay window.')
         else: meaning.append(str(len(atop['samples']))+' recorded resource samples were read; recording host/boot identity remains unverified.')
     target=data.get('event_search')
@@ -533,6 +578,14 @@ def render(data,out):
             line(out,'Observed: '+explanation['Observed'],'    ')
             line(out,explanation['What it means'],'    ')
             for step in explanation['What you can do']: advice_line(out,step,'    ','Next: ')
+        if data.get('network_service_associations_truncated'):
+            line(out,'The network-to-service association limit was reached. Additional service failures remain available.')
+        if data.get('service_recovery_truncated'):
+            line(out,'The service recovery review limit was reached. Additional service failures remain available.')
+        if data.get('storage_associations_truncated'):
+            line(out,'The storage association limit was reached. Additional blocked-task reports remain available.')
+        if data.get('oom_associations_truncated'):
+            line(out,'The OOM association limit was reached. Additional reports remain available without service attribution.')
         line(out,'Report counts can overlap and do not establish separate incidents or independent corroboration.')
     if data.get('summaries'):
         print('\nBoot summaries',file=out)
