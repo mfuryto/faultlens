@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.2
+
+- Recognize the normal `bpftrace` shutdown output after a complete HTTP
+  kernel trace. Keep incomplete traces and unexpected output inconclusive.
+
 ## 1.4.1
 
 - Fix the local HTTP kernel trace program for Ubuntu 24.04's `bpftrace`
