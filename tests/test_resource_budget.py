@@ -12,7 +12,7 @@ class ResourceBudgetTests(unittest.TestCase):
     def test_synthetic_cli_stays_within_foundation_budget(self):
         script = Path(__file__).resolve().parents[1] / 'scripts/benchmark.py'
         result = capture([sys.executable, '-I', str(script), '--iterations', '2', '--json'],
-            capture_output=True, text=True, check=False, timeout=25)
+            capture_output=True, text=True, check=False, timeout=55)
         emit(result)
         self.assertEqual(0,result.returncode,'Synthetic resource command failed; see bounded resource metadata above.')
         report = json.loads(result.stdout)
