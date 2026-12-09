@@ -403,7 +403,8 @@ def workflow_entries(data,settings,*,actions=True,expanded=False):
     all_details = rows[detail_start:]
     important = [row for row in all_details if row.kind == 'finding'
                  or row.cells[2] in ('Current snapshot: Critical', 'Current snapshot: Review')]
-    visible = rows[:detail_start] + important[:4]
+    recordings = [row for row in all_details if row.kind == 'atop']
+    visible = rows[:detail_start] + important[:4] + recordings
     visible.append(Entry(('All evidence and coverage', 'Open details',
                           'Findings, timeline, measurements and source limits', 'Enter opens all retained evidence'),
                          data, kind='investigation_details'))
