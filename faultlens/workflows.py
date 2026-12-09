@@ -266,6 +266,29 @@ def story(data):
             'gaps':gaps,'shutdown':'Unknown'}
 
 
+def save_summary(data, destination):
+    """Write a short operator summary with explicit scope, without original records."""
+    import os
+    from .cli import safe_text
+    from .root_cause import first_check
+
+    view = story(data)
+    lines = ['FaultLens investigation summary', '', view['scope'], view['answer'], view['cause'],
+             '', 'Next check: ' + view['next']]
+    if chosen := first_check(data):
+        case, candidate = chosen
+        lines.extend(['Component: ' + (case['component'] or 'Unknown'),
+                      'Evidence assessment: ' + candidate['assessment']])
+    if view['gaps']:
+        lines.extend(['', 'Coverage gaps', *dict.fromkeys(view['gaps'])])
+
+    def private_create(path, flags):
+        return os.open(path, flags, 0o600)
+
+    with open(destination, 'x', encoding='utf-8', opener=private_create) as out:
+        out.write('\n'.join(safe_text(line) for line in lines) + '\n')
+
+
 def render(data,out):
     from .presentation import line,render as render_source
     view=story(data)

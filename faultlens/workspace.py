@@ -125,6 +125,10 @@ def source_table(entry,data):
             coverage.append('System change display limit reached.')
         rows.append(Entry(('Coverage','Review limits','','Open'),changes,{'Evidence limits':coverage+changes['limits']}))
         return 'System changes',('Component','Change','Reported result','Incident relationship'),rows
+    if entry.kind == 'investigation_details':
+        from .tui_model import Settings
+        return ('All investigation evidence', ('Evidence', 'Assessment', 'Observation', 'Next step'),
+                workflow_entries(entry.original, Settings(), actions=False, expanded=True))
     if entry.kind=='root_cause_overview':
         from .root_cause import detail
         overview=entry.original
@@ -329,7 +333,7 @@ def setting_value(settings,key):
     return str(getattr(settings,key) or 'Not selected')
 
 
-def workflow_entries(data,settings,*,actions=True):
+def workflow_entries(data,settings,*,actions=True,expanded=False):
     from dataclasses import replace
     from .tui_model import Settings
     from .workflows import story
@@ -342,7 +346,9 @@ def workflow_entries(data,settings,*,actions=True):
         rows.append(Entry(('Boot filter (optional)',settings.boot_selector or 'None','Clear for all accessible boots','Enter edits filter; no extra access'),'boot_selector',None,'setting'))
     if data is None:return rows+[replace(collection_entry(5),cells=('Collection','Not collected','Choose a question','No conclusion yet'))]
     view=story(data)
-    rows.append(Entry(('Investigation answer','Cause '+data['root_cause'].lower(),view['assessment'],view['next']),data,
+    inquiry_actions, rows = rows, []
+    coverage = {'available': 'Read', 'partial': 'Partial evidence', 'unavailable': 'Evidence unavailable'}[data['state']]
+    rows.append(Entry(('Investigation answer',coverage,view['assessment'],'Open summary and scope'),data,
         {'What it means':view['answer'],'Scope':view['scope'],'What you can do':[view['next']],
          'Evidence limits':data['limitations']+view['gaps']}))
     from .root_cause import detail as hypothesis_detail, first_check
@@ -364,6 +370,7 @@ def workflow_entries(data,settings,*,actions=True):
                           'Package, service, configuration and container history','Review changes and incident links'),
                           changes,kind='system_changes',context=data))
     measured=[]
+    detail_start = len(rows)
     for name,source in data['current'].items():
         page=1 if name=='health' else 2
         for row in page_table(page,source,Settings())[1]:
@@ -389,4 +396,15 @@ def workflow_entries(data,settings,*,actions=True):
             {'What it means':'Per-query global cap across boots; readable empty, invalid and unavailable results remain distinct.','Observed':source}))
     for key in ('pstore','pstore_archive','atop'):
         if key in data:rows.append(Entry((key,data[key]['state'],'Independent optional evidence','Enter inspects retained source'),data[key],None,key))
-    return rows
+    if expanded:
+        return rows + inquiry_actions
+
+    # Keep decisions and original findings easy to reach. Full evidence has its own view.
+    all_details = rows[detail_start:]
+    important = [row for row in all_details if row.kind == 'finding'
+                 or row.cells[2] in ('Current snapshot: Critical', 'Current snapshot: Review')]
+    visible = rows[:detail_start] + important[:4]
+    visible.append(Entry(('All evidence and coverage', 'Open details',
+                          'Findings, timeline, measurements and source limits', 'Enter opens all retained evidence'),
+                         data, kind='investigation_details'))
+    return visible + inquiry_actions

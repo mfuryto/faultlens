@@ -316,7 +316,11 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
     parser.add_argument("--show-evidence", action="store_true", help="Show retained original evidence locally (investigate/diagnose/service/ssh).")
     parser.add_argument("--search-firewall", action="store_true", help="Inspect supported kernel firewall reports and bounded packet-pattern indicators (investigate/diagnose).")
     parser.add_argument('--simulate', metavar='FILE', help='Compare a JSON rule proposal with the current nftables INPUT snapshot (ports only).')
+    parser.add_argument('--save-summary', metavar='FILE',
+                        help='Save the Investigate summary locally to a new file without raw records.')
     args = parser.parse_args(argv)
+    if args.save_summary and args.command != 'investigate':
+        parser.error('--save-summary requires investigate.')
     if args.simulate is not None and args.command != 'ports':
         parser.error('--simulate requires ports.')
     if args.window is not None and args.command not in {'ssh','firewall'}:parser.error('--window is supported only with ssh or firewall.')
@@ -459,6 +463,13 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
                 attach_sessions(data,runner)
                 from .system_resources import attach as attach_resources
                 attach_resources(data,runner,args.sample_seconds)
+        if args.save_summary:
+            from .workflows import save_summary
+            try:
+                save_summary(data, args.save_summary)
+            except OSError:
+                print('Could not save the summary. Choose a new writable file.', file=stderr)
+                return 1
         if args.json:
             print(json.dumps(data, ensure_ascii=True, allow_nan=False), file=stdout)
         elif args.command=='ports':

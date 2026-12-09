@@ -948,8 +948,14 @@ class FaultlensApp(App):
         elif page in {5,6} and data and data['command'] in {'diagnose','investigate'}:
             from .investigation import story
             view=story(data)
-            summary=Text('Assessment  ',style='bold').append(literal(view.get('assessment',view['answer'])))
-            summary.append('\nScope  ',style='dim').append(literal(view['scope']))
+            if data['command'] == 'investigate':
+                summary = Text('Start here  ', style='bold').append(literal(
+                    'Open First check for the recommended next step. All evidence and coverage opens the full investigation.'
+                    if data['root_cause_overview']['cases'] else
+                    'Open Investigation answer for the result, or All evidence and coverage for source limits.'))
+            else:
+                summary=Text('Assessment  ',style='bold').append(literal(view.get('assessment',view['answer'])))
+                summary.append('\nScope  ',style='dim').append(literal(view['scope']))
         elif page==4 and data:
             summary=literal('Retained events by boot. Open an event to inspect its record and time window.')
         else:
@@ -1214,7 +1220,7 @@ class FaultlensApp(App):
         elif entry.kind=='journal_record': self.push_screen(RecordsDialog(data,record=entry.original))
         elif entry.kind=='service': self.push_screen(ServiceDialog(entry,data))
         elif entry.kind=='raw': self.push_screen(RawDialog(entry.original))
-        elif entry.kind in {'system_changes','root_cause_overview','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','retained_report','service_messages','finding_group','sockets','atop','pstore','pstore_archive','ssh_analysis','firewall_analysis','event_search','analysis','timeline','observations','interfaces','failed_services','scope_details','login_sessions','processes','filesystems'}:
+        elif entry.kind in {'system_changes','root_cause_overview','investigation_details','ports_rule_order','firewall_firewalld','firewall_firewalld_policies','firewall_firewalld_rich','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','retained_report','service_messages','finding_group','sockets','atop','pstore','pstore_archive','ssh_analysis','firewall_analysis','event_search','analysis','timeline','observations','interfaces','failed_services','scope_details','login_sessions','processes','filesystems'}:
             self.push_screen(SourceDialog(entry,data))
         else: self.push_screen(DetailDialog(entry,data))
 

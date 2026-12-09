@@ -2,6 +2,11 @@
 
 ## 1.3.0
 
+- Put the investigation answer and first check at the top. Open detailed
+  coverage and measurements from one evidence entry.
+- Add an explicit local Investigate summary export and a short comparison
+  against contiguous recorded CPU execution intervals.
+
 - Bring supported package, configuration and firewall changes into the
   incident explanation. Prioritize retained boot evidence and expose the
   first check with its original records.

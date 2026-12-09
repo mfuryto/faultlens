@@ -275,3 +275,17 @@ helper.main(['/usr/bin/atop',sys.argv[2],'20260101000000','20260101000100'])
         self.assertEqual('UTC', value['tz'])
         self.assertEqual('/nonexistent', value['home'])
         self.assertEqual(parent_limit, resource.getrlimit(resource.RLIMIT_AS))
+
+
+class RecordedCPUComparisonTests(unittest.TestCase):
+    def test_comparison_uses_six_contiguous_nonreset_intervals(self):
+        from faultlens.recording_presentation import cpu_comparison
+
+        samples = [{'interval_s': 10, 'timestamp_s': index * 10, 'since_boot': False,
+                    'recorded_hostname': 'fixture', 'cpu_execution_percent': 5 if index < 6 else 80}
+                   for index in range(7)]
+        report = {'samples': samples, 'correlations': [{'sample_index': 6}]}
+        self.assertIn('80% in the latest overlapping interval', cpu_comparison(report))
+        self.assertIn('was 5%', cpu_comparison(report))
+        samples[4]['since_boot'] = True
+        self.assertIn('preceding intervals contain a gap, reset', cpu_comparison(report))

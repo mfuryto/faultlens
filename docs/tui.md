@@ -699,3 +699,10 @@ incident open and asks for a later observation period. Start the period after
 your change. The result shows manager start and failure reports for that
 service, current manager state, and any coverage gaps. Repeat the affected
 application operation separately to confirm recovery.
+
+
+Investigate opens with the answer, first check and relevant findings. Select
+**All evidence and coverage** to browse the complete retained measurements,
+source limits and chronology. Recorded resources can compare CPU execution
+in an overlapping interval with the median of the preceding six contiguous
+intervals when the recording supports it.

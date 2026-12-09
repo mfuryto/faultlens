@@ -242,3 +242,14 @@ The TUI can hold that case while reading a later, explicitly selected window
 for the same service. Manager outcomes and recurrence evidence remain separate
 from confirming that the affected application operation works. Broader
 historical baselines and explicit report export remain open.
+
+
+### Stable 1.3.0 scope
+
+Investigate opens with the answer, first check and a short finding preview.
+All retained evidence and collection coverage remain available from one entry.
+An explicit CLI summary export creates a private new file without raw records.
+Atop shows a short CPU execution comparison where six preceding intervals are
+contiguous and comparable by recorded host and interval. Workload equivalence,
+broader longitudinal baselines, and full cross-chain or container policy
+correlation remain open.

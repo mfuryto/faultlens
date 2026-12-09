@@ -288,3 +288,37 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('possible panic signatures',story(data)['answer'])
         self.assertEqual('Unknown',data['root_cause'])
         self.assertTrue(all('pstore' not in child for child in data['investigations']))
+
+
+class InvestigationSummaryTests(unittest.TestCase):
+    def test_explicit_summary_is_private_and_preserves_existing_file(self):
+        import io
+        import stat
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from faultlens.cli import main
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'summary.txt'
+            arguments = ['investigate', '--since-us', str(START), '--until-us', str(END), '--save-summary', str(path)]
+            runner = Runner([event(message='Secret-like original message')])
+            self.assertEqual(0, main(arguments, runner=runner, stdout=io.StringIO()))
+            content = path.read_text()
+            self.assertIn('Next check:', content)
+            self.assertNotIn('Secret-like original message', content)
+            self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
+            self.assertEqual(1, main(arguments, runner=runner, stdout=io.StringIO(), stderr=io.StringIO()))
+            self.assertEqual(content, path.read_text())
+
+    def test_compact_investigation_keeps_scope_details_reachable(self):
+        from faultlens.tui_model import Settings
+        from faultlens.workspace import source_table, workflow_entries
+
+        data = collect(Runner(), mode='period', since_us=START, until_us=END)
+        rows = workflow_entries(data, Settings())
+        self.assertEqual('Investigation answer', rows[0].cells[0])
+        self.assertFalse(any(row.cells[0].startswith('Source coverage:') for row in rows))
+        details = next(row for row in rows if row.kind == 'investigation_details')
+        _, _, expanded = source_table(details, data)
+        self.assertTrue(any(row.cells[0].startswith('Source coverage:') for row in expanded))
+        self.assertTrue(any(row.kind == 'scope_details' for row in expanded))

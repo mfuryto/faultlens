@@ -29,6 +29,30 @@ def utc_time(value):
     except (ValueError,OverflowError,OSError): return str(value)+' Unix seconds'
 
 
+def cpu_comparison(source):
+    """Compare the latest correlated sample with six contiguous preceding intervals."""
+    from statistics import median
+
+    samples = source.get('samples', [])
+    if not source.get('correlations'):
+        return 'No retained incident interval to compare.'
+    index = max(item['sample_index'] for item in source['correlations'])
+    if index < 6 or index >= len(samples):
+        return 'Fewer than six preceding recorded intervals are available.'
+    target = samples[index]
+    span = samples[index - 6:index + 1]
+    interval = target['interval_s']
+    host = target.get('recorded_hostname')
+    if (not host or any(row['interval_s'] != interval or row.get('recorded_hostname') != host
+                        or row['since_boot'] or row.get('cpu_execution_percent') is None for row in span)
+            or any(new['timestamp_s'] - old['timestamp_s'] != interval for old, new in zip(span, span[1:]))):
+        return 'The preceding intervals contain a gap, reset, or a change in interval or recorded host.'
+    previous = median(row['cpu_execution_percent'] for row in span[:-1])
+    current = target['cpu_execution_percent']
+    return (f'CPU execution was {current:g}% in the latest overlapping interval. '
+            f'The median of the six preceding recorded intervals was {previous:g}%. '
+            'This describes the recording. Workload comparability and the incident cause remain unverified.')
+
 def recording_view(source):
     state=source['state']
     meaning=[]
@@ -61,7 +85,7 @@ def recording_view(source):
         meaning.append('Requested recording filename date: '+source['recording_date']+'. This selects a recording, not a verified event date or boot identity.')
     if 'window_start_s' in source and 'window_end_s' in source:
         meaning.append('Requested replay window (UTC): '+utc_time(source['window_start_s'])+' to '+utc_time(source['window_end_s'])+'. This is not an incident boundary.')
-    return {'Observed':observed,'What it means':meaning,'What you can do':[
+    return {'Observed':observed,'CPU comparison':cpu_comparison(source),'What it means':meaning,'What you can do':[
         'Review the requested recording date, window and coverage in technical details before relating samples to a symptom.',
         'Use existing recording and access settings. This view never installs a recorder or changes retention.'],
         'Evidence limits':list(LIMITS),'Technical details':source}

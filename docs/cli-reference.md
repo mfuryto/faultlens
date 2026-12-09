@@ -789,3 +789,9 @@ Details show the original lookup, any modeled OUTPUT reroute and marks
 changed by later hooks. Dynamic assignments, uncertain rule ordering
 and independent legacy marking can leave marks or routes unresolved.
 The proposal stays in memory and no test traffic is sent.
+
+
+Use `faultlens investigate --save-summary ./incident.txt` to save a concise
+local summary containing the scope, findings, next check and coverage gaps.
+The command creates a private file and refuses to overwrite an existing path.
+Original records remain available through the normal evidence views.

@@ -1,5 +1,6 @@
-faultlens (1.3.0~rc2) unstable; urgency=medium
+faultlens (1.3.0) stable; urgency=medium
 
+  * Simplify Investigate and add a private local summary and recorded CPU comparison.
   * Prioritize incident evidence and link supported changes to exact failures.
   * Add a retained before-and-after service investigation.
 
