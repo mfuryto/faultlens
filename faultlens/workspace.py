@@ -251,6 +251,89 @@ def source_table(entry,data):
         return 'Local sockets',('Protocol','State','Local endpoint','Peer endpoint'),[
             Entry((row['protocol'].upper(),row['state'],row['local']['original'],row['peer']['original']),row,socket_view(row),'socket')
             for row in source['rows']]
+    if entry.kind == 'historical_baseline':
+        from .investigation import excerpt, utc
+        from .recording_presentation import (application_detail, baseline_detail, baseline_labels, baseline_values, invocation_values,
+                                              invocation_window, recovery_detail, recovery_trend_detail, utc_time)
+        baseline = entry.original
+        samples = data.get('atop', {}).get('samples', ())
+        index = baseline.get('sample_index')
+        incident_sample = [samples[index]] if type(index) is int and 0 <= index < len(samples) else []
+        rows = []
+        if 'resource_trends' in baseline:
+            if check := baseline.get('application'):
+                navigation = {'baseline_records': check['records']}
+                if not check['signals']:
+                    navigation['local_http_check'] = check.get('probe_target', {})
+                rows.append(Entry(('Application response', check['label'], ''), check, application_detail(check),
+                                  navigation=navigation))
+            for trend in baseline['resource_trends']:
+                rows.append(Entry((trend['measure'], trend['status'], trend['confidence']), trend,
+                                  recovery_trend_detail(trend)))
+            journal = baseline['journal']
+            rows.append(Entry(('Service journal', journal['label'], ''), journal, recovery_detail(baseline),
+                              navigation={'baseline_records': journal['records']} if journal['records'] else None))
+            return entry.cells[0], ('Measure', 'Follow-up', 'Confidence'), rows
+        if 'restart_cases' in baseline:
+            for case in baseline['restart_cases']:
+                observed, confidence = baseline_labels(case)
+                restart_time = utc(case['restart_us'])[11:19]
+                summary = case['recovery_assessment']['outcome'] if 'recovery_assessment' in case else confidence + ' | ' + observed
+                rows.append(Entry((case['unit'], restart_time + ' UTC', summary),
+                                  case, baseline_detail(case), 'historical_baseline'))
+            return entry.cells[0], ('Service', 'Restart (UTC)', 'Comparison'), rows
+        if restarts := baseline.get('invocation_resources'):
+            rows.append(Entry(('Before and after restart', 'Open details', restarts['reason']),
+                              restarts, None, 'historical_baseline'))
+        if assessment := baseline.get('recovery_assessment'):
+            rows.append(Entry(('Recovery after restart', assessment['outcome'], 'Open details'),
+                              assessment, recovery_detail(assessment), 'historical_baseline'))
+        for row in (*baseline.get('deviations', ()), *baseline.get('invocation_metrics', ())):
+            measured = baseline_values(row)
+            if 'invocation_intervals' in baseline:
+                basis = {'After median': f"{row['current']:g} {row['unit']}",
+                         'Before median': f"{row['median']:g} {row['unit']}",
+                         'Assessment': 'Deviation' if row in baseline['deviations'] else 'No clear deviation'}
+            elif 'dates' in row:
+                basis = {'Matched dates': ', '.join(row['dates'])}
+            elif 'window_us' in row:
+                basis = {'Comparable two-minute windows': str(row['intervals']),
+                         'Incident window (UTC)': ' to '.join(map(utc, row['window_us'])),
+                         'Earlier report counts (oldest first)': ', '.join(map(str, row['reference_windows'])),
+                         'Incident reports': [excerpt(record['message']) for record in row['records']]}
+            else:
+                basis = {'Comparable intervals': str(row['intervals'])}
+            if 'timestamp_s' in baseline:
+                basis['Incident interval (UTC)'] = (utc_time(baseline['timestamp_s'] - baseline['interval_s'])
+                                                    + ' to ' + utc_time(baseline['timestamp_s']))
+            originals = row.get('records', [])
+            if row.get('details'):
+                originals = [*incident_sample, *originals]
+            rows.append(Entry((row['label'], measured, row['confidence']), row,
+                              {'Recorded value vs median': measured, **basis, **row.get('details', {}),
+                               'Evidence': row['reason'], 'First check': row['next_check'], 'Limits': baseline['limit']},
+                              navigation={'baseline_records': originals} if originals else None))
+        for link in baseline.get('associations', ()):
+            originals = [*incident_sample, *link['records']]
+            coverage = 'Cgroup metrics available' if link['details'].get('Cgroup measurements') else link['coverage']
+            rows.append(Entry((link['unit'], coverage, link['status']), link, link['details'],
+                              navigation={'baseline_records': originals} if originals else None))
+        for reading in baseline.get('invocation_intervals', ()):
+            phase = reading['phase']
+            scope = invocation_window(reading)
+            index = reading['sample_index']
+            originals = [samples[index], *reading['records']] if 0 <= index < len(samples) else reading['records']
+            rows.append(Entry((f"{phase} | {utc(reading['end_us'])[11:19]} UTC",
+                               'Open interval', reading['status']), reading,
+                              {'Recorded interval (UTC)': scope, 'Invocation': reading['invocation_id'] or 'Unverified',
+                               'Assessment': reading['status'], 'Evidence': reading['reason'],
+                               'Cgroup readings': invocation_values(reading)},
+                              navigation={'baseline_records': originals} if originals else None))
+        originals = baseline.get('records', [])
+        rows.append(Entry(('Coverage and limits', 'Open details', ''), baseline, baseline_detail(baseline),
+                          navigation={'baseline_records': originals} if originals else None))
+        value_heading = 'After vs before' if 'invocation_intervals' in baseline else 'Recorded vs typical'
+        return entry.cells[0], ('Measure', value_heading, 'Confidence'), rows
     if entry.kind=='atop':
         return 'Recorded resource samples',('Sample','UTC interval','Scope'),[
             Entry((str(row['sample_index']),sample_label(row),'Host/boot unverified'),row,sample_view(row)) for row in source['samples']]
@@ -376,8 +459,14 @@ def workflow_entries(data,settings,*,actions=True,expanded=False):
         for row in page_table(page,source,Settings())[1]:
             current=replace(row,cells=(row.cells[0],row.cells[1],'Current snapshot: '+row.cells[2],row.cells[3]),context=source)
             (rows if row.cells[2] in {'Critical','Review'} else measured).append(current)
+    from .recording_presentation import baseline_labels, investigation_baselines
+
     for child in data['investigations']:
         for row in investigation_entries(child):rows.append(replace(row,context=child))
+        for title, baseline in investigation_baselines(child):
+            observed, confidence = baseline_labels(baseline)
+            rows.append(Entry((title, confidence, observed, baseline['next_check']),
+                              baseline, None, 'historical_baseline', child))
         if child.get('atop',{}).get('state') in {'available','partial','unavailable'}:
             recording=child['atop']
             rows.append(Entry(('Recorded resources',recording['state'].capitalize(),
@@ -403,7 +492,7 @@ def workflow_entries(data,settings,*,actions=True,expanded=False):
     all_details = rows[detail_start:]
     important = [row for row in all_details if row.kind == 'finding'
                  or row.cells[2] in ('Current snapshot: Critical', 'Current snapshot: Review')]
-    recordings = [row for row in all_details if row.kind == 'atop']
+    recordings = [row for row in all_details if row.kind in {'atop', 'historical_baseline'}]
     visible = rows[:detail_start] + important[:4] + recordings
     visible.append(Entry(('All evidence and coverage', 'Open details',
                           'Findings, timeline, measurements and source limits', 'Enter opens all retained evidence'),

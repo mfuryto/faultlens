@@ -30,7 +30,7 @@ def _sample(rows, reset):
     total_ticks = sum(ticks)
     def percent(value):
         return None if reset or total_ticks == 0 else round(100 * value / total_ticks, 2)
-    return {'since_boot': reset,
+    return {'since_boot': reset, 'logical_cpus': count,
             'cpu_busy_percent': percent(total_ticks - ticks[3] - ticks[4]),
             'cpu_execution_percent': percent(total_ticks - ticks[3] - ticks[4] - ticks[7]),
             'cpu_idle_percent': percent(ticks[3]),
@@ -42,18 +42,19 @@ def _sample(rows, reset):
 
 
 def samples(text: str, *, extended=False) -> list[dict]:
+    from .recorded_cgroups import MAX_CGROUP_ROWS, membership
     from .resource_history import LABELS, MAX_ROWS, normalize, validate_row
     if type(extended) is not bool:
         raise ValueError('Invalid resource profile')
     if len(text.encode('utf-8')) > MAX_OUTPUT_BYTES:
         raise ValueError('Atop output exceeds limit')
     result, rows, reset, header, host, extra = [], {}, False, None, None, []
-    native_records = []
+    native_records, cgroups = [], []
     for line in text.splitlines():
         if not line.strip():
             continue
         if line == 'RESET':
-            if rows or extra or reset:
+            if rows or extra or cgroups or reset:
                 raise ValueError('Unexpected reset boundary')
             reset = True
             native_records.append(line)
@@ -68,17 +69,24 @@ def samples(text: str, *, extended=False) -> list[dict]:
             value['recorded_hostname'] = host
             value['source_records'] = native_records + [line]
             if extended:
+                page = int(rows['MEM'][0])
+                cgroup_data = membership(cgroups, page) if cgroups else None
+                direct_readings = (cgroup_data or {}).get('measurements', {}).values()
+                usable_cgroup = any(any(metric is not None for metric in row.values()) for row in direct_readings)
                 value['extended'] = normalize(extra, reset=reset, interval=interval,
-                    hz=int(rows['CPU'][0]), page=int(rows['MEM'][0]))
+                    hz=int(rows['CPU'][0]), page=page, allow_missing_process_halves=usable_cgroup)
+                if cgroup_data is not None:
+                    value['extended']['cgroups'] = cgroup_data
             value.update(sample_index=len(result), timestamp_s=timestamp, interval_s=interval)
             result.append(value)
             rows, reset, header = {}, False, None
             extra = []
-            native_records = []
+            native_records, cgroups = [], []
             continue
         fields = line.split()
-        allowed = {'CPU', 'MEM', 'SWP'} | (LABELS if extended else set())
-        if not 9 <= len(fields) <= 64 or fields[0] not in allowed:
+        allowed = {'CPU', 'MEM', 'SWP'} | (LABELS | {'CGR'} if extended else set())
+        if (not fields or fields[0] not in allowed or len(fields) < 6
+                or (fields[0] != 'CGR' and not 9 <= len(fields) <= 64)):
             raise ValueError('Unsupported Atop record')
         label, identity, epoch, date, clock, period = fields[:6]
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,252}', identity):
@@ -91,6 +99,12 @@ def samples(text: str, *, extended=False) -> list[dict]:
             raise ValueError('Inconsistent UTC header')
         if label in rows or (header is not None and header != (timestamp, interval)) or (host is not None and host != identity):
             raise ValueError('Mixed or duplicate sample metadata')
+        if label == 'CGR':
+            # An unusable optional membership table leaves process measurements available.
+            if len(cgroups) <= MAX_CGROUP_ROWS:
+                cgroups.append(fields[6:] if len(cgroups) < MAX_CGROUP_ROWS else ())
+            host, header = identity, (timestamp, interval)
+            continue
         if label in LABELS:
             if len(extra) >= MAX_ROWS:
                 raise ValueError('Extended resource row limit')
@@ -101,7 +115,7 @@ def samples(text: str, *, extended=False) -> list[dict]:
         if label not in LABELS:
             rows[label] = fields[6:]
         native_records.append(line)
-    if rows or extra or reset:
+    if rows or extra or cgroups or reset:
         raise ValueError('Truncated sample')
     return result
 
@@ -153,7 +167,7 @@ def attach(data: dict, records, runner, date: str, *, extended=False, inquiry_wi
         output['limitations'].extend([
             'Extended disk/network counters describe reported rows only; virtual layers can double-count the same activity.',
             'Recorded host/device/interface names, process IDs/names, wait channels and source lines are available locally; they do not verify current identity or causality.',
-            'Atop -Z renders spaces in process names/wait channels as underscores. Source lines preserve that native output; command lines are not collected by this profile.',
+            'Atop -Z renders spaces in process names/wait channels as underscores. Process command lines are not collected. Optional cgroup PID membership comes from the same recording sample.',
             'Thread, exited and RESET resource rows remain inspectable but are labeled and excluded from interval process aggregates.',
             'Process sums exclude thread and exited-process resources; exited rows remain counted separately. Resident memory can count shared pages repeatedly.',
             'Process coverage depends on the recording and accounting support; no rows or zero values do not prove no activity.',
@@ -259,7 +273,23 @@ def attach(data: dict, records, runner, date: str, *, extended=False, inquiry_wi
                     < event <= value['timestamp_s'] * 1000000):
                 if len(output['correlations']) >= MAX_CORRELATIONS:
                     output['correlation_limit_reached'] = True
+                    attach_baselines(output, read, extended_inquiry=inquiry_window is not None and extended)
                     return
                 output['correlations'].append({'finding_index': index, 'sample_index': value['sample_index'],
                     'confidence': 'Possible', 'relationship': 'wall_clock_interval_overlap', 'cause_confidence': 'Unknown',
                     'limitation': 'CPU is an interval average; memory/swap snapshots are at the sample end, not necessarily the event time.'})
+    attach_baselines(output, read, extended_inquiry=inquiry_window is not None and extended)
+
+
+def attach_baselines(output, read, *, extended_inquiry):
+    from .recorded_baselines import evaluate
+
+    output['baseline'] = evaluate(output)
+    if extended_inquiry:
+        from .process_baselines import evaluate_processes
+        from .workload_baselines import evaluate_days
+
+        daily = evaluate_days(output, read)
+        output['process_baseline'] = daily.pop('process_baseline', None) or evaluate_processes(output)
+        output['service_resource_history'] = daily.pop('service_resource_history', [])
+        output['multi_day_baseline'] = daily

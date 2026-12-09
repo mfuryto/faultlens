@@ -85,7 +85,7 @@ def qualify(target,wheelhouse,artifact=None):
             check=['docker','exec','--user','65534:65534','--env','HOME=/tmp/faultlens-package-operator',
                    '--env','XDG_CONFIG_HOME=/tmp/faultlens-package-operator/.config',
                    '--env','TERM=xterm-256color',cid,'/usr/bin/python3','-I','-B','/checks/installed_package_check.py']
-            installed=run([*check,'installed'])
+            installed=run([*check,'installed'],timeout=180)
             run([*apt,'--no-install-recommends','-y','install','/packages/'+upgrade.name])
             run([*check,'upgraded'])
             run([*apt,'--no-download','-y','purge','faultlens'])

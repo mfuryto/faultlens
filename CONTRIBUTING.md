@@ -51,7 +51,8 @@ it cannot prevent forced additions or remove previously tracked data.
   provenance, supported versions, vulnerability review, and reproducibility strategy.
   Add a lock with hashes before installing Python dependencies in CI or releases.
 - Document technical justification before adding a daemon, database, external service,
-  or heavyweight dependency. Runtime network access and telemetry are out of scope.
+  or heavyweight dependency. The explicit loopback HTTP check is the only runtime
+  network request. External network requests and telemetry are out of scope.
 
 ## CI changes
 

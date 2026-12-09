@@ -49,6 +49,7 @@ class AtopParserTests(unittest.TestCase):
     def test_units_guest_exclusion_and_recorded_hostname(self):
         value, = samples(sample())
         self.assertEqual(20, value['cpu_busy_percent'])
+        self.assertEqual(1, value['logical_cpus'])
         self.assertEqual(4096000, value['memory_total_bytes'])
         self.assertEqual(1638400, value['memory_free_bytes'])
         self.assertEqual(307200, value['swap_used_bytes'])
@@ -103,6 +104,7 @@ class CorrelationTests(unittest.TestCase):
         data = diagnose(runner, atop_date='20260101')
         self.assertTrue(data['atop']['correlation_limit_reached'])
         self.assertEqual(500, len(data['atop']['correlations']))
+        self.assertEqual('insufficient', data['atop']['baseline']['state'])
         self.assertTrue(all(finding['confidence'] == 'Confirmed' for finding in data['findings']))
         self.assertEqual('Unknown', data['root_cause'])
 
@@ -275,17 +277,3 @@ helper.main(['/usr/bin/atop',sys.argv[2],'20260101000000','20260101000100'])
         self.assertEqual('UTC', value['tz'])
         self.assertEqual('/nonexistent', value['home'])
         self.assertEqual(parent_limit, resource.getrlimit(resource.RLIMIT_AS))
-
-
-class RecordedCPUComparisonTests(unittest.TestCase):
-    def test_comparison_uses_six_contiguous_nonreset_intervals(self):
-        from faultlens.recording_presentation import cpu_comparison
-
-        samples = [{'interval_s': 10, 'timestamp_s': index * 10, 'since_boot': False,
-                    'recorded_hostname': 'fixture', 'cpu_execution_percent': 5 if index < 6 else 80}
-                   for index in range(7)]
-        report = {'samples': samples, 'correlations': [{'sample_index': 6}]}
-        self.assertIn('80% in the latest overlapping interval', cpu_comparison(report))
-        self.assertIn('was 5%', cpu_comparison(report))
-        samples[4]['since_boot'] = True
-        self.assertIn('preceding intervals contain a gap, reset', cpu_comparison(report))

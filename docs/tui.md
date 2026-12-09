@@ -703,6 +703,206 @@ application operation separately to confirm recovery.
 
 Investigate opens with the answer, first check and relevant findings. Select
 **All evidence and coverage** to browse the complete retained measurements,
-source limits and chronology. Recorded resources can compare CPU execution
-in an overlapping interval with the median of the preceding six contiguous
-intervals when the recording supports it.
+source limits and chronology. When Atop samples are retained, open
+**Historical baseline** to see the largest actionable deviations, the recorded
+value and its typical value, the strength of the comparison and what to check
+first. The view compares the latest retained interval overlapping a finding
+with the median and spread of 6–24 contiguous preceding intervals.
+
+The baseline covers CPU execution, I/O wait, steal, free RAM and swap use.
+Extended recordings can include disk I/O time, interface drops and traffic
+rates. A short comparison or one based on a device or interface label is
+marked **Limited**. Missing data and gaps reduce coverage. Confidence
+describes the recorded comparison. The workload and incident cause are
+still unverified.
+
+With extended Atop replay enabled, **Multi-day baseline** checks the same
+local time on up to four weekdays or weekend days of the same kind within
+the preceding two weeks. The reference uses one measurement per matched date.
+FaultLens checks recorded host, CPU count, RAM and swap capacity, sampling
+interval, and active process names and counts in two continuous intervals
+before each measurement. This lets an incident spike appear as a deviation.
+A match requires at least 75% overlap in the recorded process activity. A well
+supported host comparison requires four dates with at least 90% overlap and
+at least two shared process names. Device and interface comparisons using
+recorded labels remain **Limited**.
+
+Open **Coverage and limits** to see which dates matched, which recordings
+were missing, and which windows could not be compared. At least two matching
+days are required. Ambiguous clock windows are skipped. Windows crossing
+midnight need a read from each recording date and can exhaust the four-read
+budget sooner. The process match provides evidence of a similar workload.
+Actual request volume, service identity and cause remain unverified.
+
+**Service baseline** compares systemd failure reports and automatic restart
+schedules for the same unit and boot. It uses up to six earlier two-minute
+windows inside the selected inquiry, with at least three reference windows
+and prior activity for the unit. The comparison is marked **Limited** because
+journal visibility can vary. Capped queries, reported loss and ambiguous clock
+mapping can leave the comparison unavailable.
+
+With extended Atop enabled, **Process baseline** compares CPU use, resident
+RAM and major page faults for the same recorded process name and instance
+count. It uses matching prior days when available, or six or more comparable
+preceding intervals. PID changes can occur between recordings. The comparison
+is **Limited** because executable and service identity remain unverified.
+
+Select a deviation to see the typical value, the reference windows or dates,
+and what to check first. **Records** opens the retained journal reports or
+the incident's Atop sample. **Coverage and limits** explains missing history.
+
+**Service resources** groups measured processes by the system service cgroups
+and PID lists recorded in the same Atop sample. It requires extended replay
+with Atop 2.11 or later and recordings that contain cgroup v2 membership.
+When the recording contains direct cgroup counters, the view compares
+service CPU, charged memory, read and write rates, and recorded pressure
+against the same service cgroup in earlier samples. CPU pressure uses the
+recorded `some` stall time. Memory and I/O pressure use `full` stall time.
+This works when process
+rows or PID membership are incomplete. The service cgroup already includes
+its descendants. Negative or missing measurements are skipped. Interval
+rates require a preceding recording of the same path and are withheld when
+the journal shows a lifecycle change during the incident sample.
+
+The view can use matched workload days or preceding intervals. When process
+activity is unavailable, a cgroup reference can match by local time and day
+type, with an explicit workload uncertainty. If direct CPU or charged memory
+is unavailable, comparable process-only CPU or RSS can still be shown under
+its own measurement label. Major faults use process measurements.
+
+The invocation link has its own status. Agreement between the manager's start
+report and in-interval journal records for the measured processes with matching
+host, PIDs and cgroups supports the link. With a single source or evidence from
+only some members, the link is **Possible**.
+Conflicting IDs, cgroups or lifecycle changes during the sample leave it
+**Uncertain**. **Records** opens the Atop sample and retained journal evidence.
+The resource comparison remains **Limited** because membership is a snapshot
+and earlier reference samples may cover different invocations.
+
+In **Service resources**, open **Before and after restart** to compare direct
+cgroup readings across two recorded systemd invocations. The comparison shows
+the median after versus before the restart. It uses at least two usable
+measurements per side for each metric and shows up to six intervals per
+phase. Earlier invocations whose start is outside the inquiry require a
+matching journal sender in each interval and an explicit manager boundary.
+
+Intervals overlapping a transition, containing contradictory evidence or
+lacking usable journal coverage are marked **Uncertain** and excluded from
+both medians. Open an interval and select **Records** to inspect its retained
+Atop sample and journal evidence. The comparison describes a resource change.
+Workload and the effect of the restart remain unverified.
+
+Open **Recovery after restart** inside the restart comparison to see the
+resource trend and the service journal separately. Normalization requires
+two consecutive comparable readings within an independent baseline. A later
+reading with the original deviation marks its return. Persistent and newly
+observed deviations have their own assessments, as do gaps and uncertain
+membership. The baseline uses
+matched historical days or clean intervals earlier than the pre-restart
+comparison. Time-only references retain workload uncertainty.
+
+A later systemd failure for the same invocation takes precedence over
+normal-looking resource readings. A restart schedule, incomplete journal
+coverage or application errors can leave recovery uncertain. The outcome
+describes the retained period. Check the affected application operation to
+verify functionality.
+
+**Application response** in the recovery view shows completed HTTP replies
+recorded for the restarted invocation. It uses structured server journal
+fields or Caddy JSON access logs when those logs reach the journal. When a
+response is missing, Investigate can read a bounded slice of the unit journal
+for the same boot and period. **Check after fix** also uses replies in the
+selected later unit logs.
+
+Readiness and health endpoint responses, ordinary requests, liveness,
+redirects and errors are shown distinctly. Conflicting replies or unavailable
+records leave health uncertain. A response observed before a later failure
+remains visible with that timing. **Records** opens the original journal
+evidence. The journal assessment sends no requests and establishes only what the retained
+endpoint reported.
+
+When the journal has no replies, open **Local HTTP check** in **Application
+response** or **Check after fix**. Enter an endpoint such as
+`http://localhost:8080/health`, then select **Run check** to send one GET.
+The check allows plain HTTP on loopback addresses only. `localhost` uses
+`127.0.0.1`. Use `[::1]` for IPv6. The request times out after two seconds
+and stops at the first final HTTP status, including redirects.
+
+The dialog shows when the request ran, the HTTP status and the link to the
+selected service. After receiving the response, FaultLens allows up to three
+seconds to identify the accepted server socket
+using both ends of the TCP connection. The socket owner’s cgroup and
+systemd’s properties can corroborate the service. A stable match to the
+systemd main PID can also identify the live invocation. For a worker, FaultLens
+checks when it started and whether its process ancestry leads to the systemd
+main process. It also reads recent trusted journal metadata for the exact PID,
+cgroup and boot. This can identify a reparented worker or one that survived a
+restart. The dialog distinguishes the same invocation, another invocation or
+boot, and another service such as a reverse proxy.
+
+If multiple processes share the accepted socket, FaultLens can identify the
+response writer when one of those processes reports the write to the native
+system journal. Each manual GET carries a fresh `X-FaultLens-Probe-ID` header.
+The journal record must match that ID, the accepted socket inode and the
+observed HTTP status. FaultLens checks the journal's PID, cgroup, boot and
+timing against the live socket evidence, then assesses the writer's invocation
+separately. A matching record can identify the writer even when another owner
+belongs to a different invocation.
+
+For services that support this check, emit these structured fields directly
+from the process that successfully wrote the response status to the accepted
+socket:
+
+| Journal field | Value |
+| --- | --- |
+| `FAULTLENS_HTTP_PROBE_ID` | The request's `X-FaultLens-Probe-ID`, validated as 32 lowercase hexadecimal characters |
+| `FAULTLENS_HTTP_RESPONSE_WRITTEN` | `1` after writing the status to the client socket |
+| `FAULTLENS_HTTP_SOCKET_INODE` | The accepted connection's numeric socket inode, for example from `fstat(fd).st_ino` |
+| `HTTP_RESPONSE_STATUS_CODE` | The HTTP status sent on that socket |
+
+Use the service's native journal API in the writing process, without handing
+off the record to a separate logger. A handler that only generates the response
+or sends it to an upstream proxy cannot report a write to the client socket.
+
+If the write record is missing, conflicting or unavailable, the writer remains
+uncertain. FaultLens can still report a shared invocation when every stable
+reported owner supports it. A matching write record from outside the verified
+owner set leaves the response invocation uncertain. Quickly closed sockets,
+restricted access and changing owners can also leave attribution uncertain.
+
+**Trace check** runs the same single GET with a temporary local kernel trace.
+It requires an existing trusted `bpftrace` executable, compatible kernel BTF
+and permission to attach the TCP probes. FaultLens does not change permissions.
+The trace records socket identity, TCP sequence ranges and process identity.
+It captures no HTTP payload. FaultLens checks that one verified process wrote
+the entire final HTTP header range and uses the existing systemd evidence for
+that process's invocation. Incomplete ranges, multiple writers, changing
+socket ownership or disagreement with the journal leave the response
+attribution uncertain. The HTTP outcome remains visible if tracing is
+unavailable. Closing the dialog detaches the temporary trace. The probes also
+have a five-second limit after attachment.
+
+Run both shared-socket verification cases from the installed package on a Linux host
+with systemd, trusted `bpftrace` and `ss` executables, and existing permission
+to start transient system units and attach the TCP probes:
+
+```sh
+faultlens verify-http-trace
+```
+
+The command creates temporary loopback-only services without response-write
+journal records. They check the worker PID against the process created by the
+fixture and the invocation ID against the system manager. When the main
+process and worker split the final headers, the tests require the writer to
+remain uncertain while the shared invocation is still shown. An opted-in
+run fails if real tracing or systemd is unavailable.
+
+The response covers the local endpoint. Upstream
+application health, the response body and recovery during the original incident
+remain unverified. The journal assessment remains unchanged.
+
+For applications using structured native journal fields, set
+`HTTP_ROLE=server`, `HTTP_REQUEST_METHOD`, `HTTP_RESPONSE_STATUS_CODE` and
+optionally `HTTP_ROUTE` on a completed request record. FaultLens uses the
+journal's unit, invocation, host and boot metadata for attribution. The
+response summary retains the status and route category without the request URL.

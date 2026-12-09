@@ -107,7 +107,8 @@ async def workspace_check():
 
 
 def resource_checks(capture):
-    for driver,timeout in (('benchmark',25),('vps_acceptance',30)):
+    # The outer watchdog covers dozens of subprocesses. Each driver enforces its own budgets.
+    for driver,timeout in (('benchmark',55),('vps_acceptance',50)):
         wrapper=HOME/(driver+'-installed.py')
         wrapper.write_text("""import sys
 sys.dont_write_bytecode=True
@@ -178,6 +179,13 @@ def main():
     probe=subprocess.run(['/usr/bin/faultlens','--version'],cwd=poison,
                          env={**os.environ,'PYTHONPATH':str(poison)},capture_output=True,text=True,timeout=10)
     if probe.returncode!=0 or not probe.stdout.startswith('Faultlens '): raise ValueError('Installed launcher isolation failed')
+    trace_fixture = Path('/usr/share/faultlens/faultlens/_http_trace_fixture.py')
+    if not trace_fixture.is_file():
+        raise ValueError('The installed shared-socket fixture is missing')
+    # Qualification containers lack a system manager and tracing privileges.
+    verify = _capture(['/usr/bin/faultlens', 'verify-http-trace'], timeout=30, limit=32768)
+    if verify.state != 'completed' or verify.returncode != 1 or 'Ran 2 tests' not in verify.stdout:
+        raise ValueError('The installed verifier did not run both cases and report unavailable tracing')
     for options in (('status',),('health',),('network','--sockets','--network-context'),('service','--unit','systemd-journald.service'),('history','--system-journal'),
                     ('diagnose','--boot','0','--system-journal'),
                     ('investigate','--mode','period','--since-us','0','--until-us','1','--system-journal'),('ssh','--window','hour','--system-journal'),('firewall','--window','hour','--system-journal'),('ports',)):

@@ -205,6 +205,16 @@ def collect(runner=None,*,sources=None,mode='now',boot_id=None,boot_index=None,s
         source['inquiry_context']={'mode':mode,'requested_window':dict(data['requested_window']),
             'requested_boot_filter':data['boot_filter']['requested'],'resolved_boot_filter':boot_id,
             'journal_scope':data['journal_scope']['requested'],'source_role':'current_snapshot'}
+    from .service_baselines import build as service_baseline
+    from .service_resources import build as service_resources
+    from .invocation_resources import build as invocation_resources
+    for child in data['investigations']:
+        if baseline := service_baseline(child, since_us):
+            child['service_baseline'] = baseline
+        if resources := service_resources(child):
+            child['service_resources'] = resources
+            if restarts := invocation_resources(child, runner):
+                resources['invocation_resources'] = restarts
     from .system_changes import build as system_changes
     data['system_changes']=system_changes(data,sources,runner)
     from .root_cause import build
@@ -313,6 +323,52 @@ def render(data,out):
             line(out,'The overview was capped. Additional findings remain in the source views.')
         for gap in overview['source_gaps']:
             line(out,'Coverage gap | '+gap)
+    from .recording_presentation import (application_detail, baseline_detail, baseline_labels, baseline_values,
+                                         investigation_baselines, invocation_window, recovery_detail)
+    for child in data['investigations']:
+        for title, baseline in investigation_baselines(child):
+            observed, confidence = baseline_labels(baseline)
+            print('\n' + title, file=out)
+            line(out, observed + ' | ' + confidence)
+            for row in baseline.get('deviations', []):
+                line(out, f"{row['label']} | {baseline_values(row)} | {row['confidence']}", '  ')
+            line(out, 'First check: ' + baseline['next_check'])
+            line(out, baseline['reason'])
+            info = baseline_detail(baseline)
+            for item in (*info.get('Earlier dates', ()), *info.get('Service coverage', ())):
+                line(out, item, '  ')
+            if baseline.get('limit'):
+                line(out, baseline['limit'])
+            if restarts := baseline.get('invocation_resources'):
+                print('\nBefore and after restart', file=out)
+                line(out, restarts['reason'])
+                for case in restarts['restart_cases']:
+                    line(out, case['unit'] + ' | ' + case['reason'])
+                    info = baseline_detail(case)
+                    for label in ('Restart report (UTC)', 'Before invocation', 'After invocation'):
+                        line(out, label + ' | ' + info[label], '  ')
+                    if assessment := case.get('recovery_assessment'):
+                        info = recovery_detail(assessment)
+                        line(out, 'Recovery after restart | ' + assessment['outcome'], '  ')
+                        for label in ('Resource assessment', 'Service journal', 'Journal follow-up through (UTC)',
+                                      'Last usable resource measurement (UTC)', 'Limits'):
+                            line(out, label + ' | ' + info[label], '    ')
+                        if check := assessment.get('application'):
+                            app_info = application_detail(check)
+                            line(out, 'Application response | ' + check['label'] + ' | ' + check['reason'], '    ')
+                            for response in app_info.get('Observed HTTP responses (UTC)', ()):
+                                line(out, response, '      ')
+                        for trend in assessment['resource_trends']:
+                            line(out, trend['measure'] + ' | ' + trend['status'] + ' | ' + trend['reason'], '    ')
+                        line(out, 'Recovery check: ' + assessment['next_check'], '    ')
+                    for row in case['deviations']:
+                        line(out, f"{row['label']} | after vs before | {baseline_values(row)} | {row['confidence']}", '  ')
+                    if case['state'] == 'no_deviations':
+                        line(out, 'No clear resource deviation across the comparable intervals.', '  ')
+                    for reading in case['invocation_intervals']:
+                        if reading['status'] == 'Uncertain':
+                            line(out, 'Uncertain | ' + invocation_window(reading) + ' | ' + reading['reason'], '  ')
+                    line(out, 'First check: ' + case['next_check'], '  ')
     changes=data.get('system_changes')
     if changes:
         from .system_changes import detail as change_detail

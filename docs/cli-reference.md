@@ -23,6 +23,7 @@ Run as the current user with existing source permissions. With no command,
 | `faultlens history` | Accessible boot listing |
 | `faultlens incidents` | Bounded summaries from retained boots |
 | `faultlens diagnose` | Technical single-boot compatibility reader |
+| `faultlens verify-http-trace` | Run both bundled shared-socket checks using existing systemd and eBPF access |
 | `faultlens --help` / `--version` | Options / application version |
 
 For a source checkout, substitute `.venv/bin/python bin/faultlens` for the installed

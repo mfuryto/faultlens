@@ -242,6 +242,283 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual('Recorded resource samples',app.screen.heading)
             self.assertEqual(1,len(app.screen.entries))
 
+    async def test_investigation_baseline_shows_measurement_confidence_and_first_check(self):
+        from dataclasses import replace
+        from tests.test_recorded_baselines import baseline_investigation
+
+        app = self.app()
+        app.session.settings = replace(app.session.settings, investigation_mode='period')
+        app.snapshots[5] = baseline_investigation()
+        async with app.run_test(size=(66, 28)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot, lambda: app.page == 5 and bool(app.entries.get(5)))
+            row, entry = next((i, entry) for i, entry in enumerate(app.entries[5])
+                              if entry.kind == 'historical_baseline')
+            self.assertEqual(('Historical baseline', 'Limited', 'CPU execution 50% vs 20%'), entry.cells[:3])
+            app.query_one('#grid-5', DataTable).move_cursor(row=row)
+            await pilot.press('enter')
+            self.assertIsInstance(app.screen, SourceDialog)
+            self.assertEqual('Historical baseline', app.screen.heading)
+            self.assertIn('First check: Compare the recorded processes',
+                          str(app.screen.query('.hint').first().render()))
+            deviation = app.screen.entries[0]
+            self.assertEqual(('CPU execution', '50 % vs 20 %', 'Limited'), deviation.cells[:3])
+            self.assertIn('Compare the recorded processes', deviation.detail['First check'])
+            self.assertEqual('7', deviation.detail['Comparable intervals'])
+
+    async def test_investigation_opens_multiday_deviations_and_date_coverage(self):
+        from dataclasses import replace
+        from tests.test_workload_baselines import DailyRunner, PAST_DATES, local_zone
+
+        app = self.app()
+        app.session.settings = replace(app.session.settings, investigation_mode='period')
+        with local_zone('UTC'):
+            app.snapshots[5] = DailyRunner().investigate()
+        async with app.run_test(size=(66, 28)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot, lambda: app.page == 5 and bool(app.entries.get(5)))
+            index, entry = next((i, row) for i, row in enumerate(app.entries[5])
+                                if row.cells[0] == 'Multi-day baseline')
+            self.assertEqual(('Well supported', 'CPU execution 50% vs 20%'), entry.cells[1:3])
+            table = app.query_one('#grid-5', DataTable)
+            table.move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertIsInstance(app.screen, SourceDialog)
+            self.assertEqual('Multi-day baseline', app.screen.heading)
+            self.assertEqual(', '.join(PAST_DATES), app.screen.entries[0].detail['Matched dates'])
+            self.assertIn('100% process-activity match', app.screen.entries[-1].detail['Earlier dates'][0])
+            self.assertIn('First check: Compare the recorded processes',
+                          str(app.screen.query('.hint').first().render()))
+
+    async def test_service_baseline_opens_original_incident_reports(self):
+        from dataclasses import replace
+        from faultlens.textual_app import RecordsDialog
+        from tests.test_component_baselines import service_investigation
+
+        app = self.app()
+        app.session.settings = replace(app.session.settings, investigation_mode='period')
+        app.snapshots[5] = service_investigation()
+        async with app.run_test(size=(85, 30)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot, lambda: app.page == 5 and bool(app.entries.get(5)))
+            index = next(i for i, row in enumerate(app.entries[5])
+                         if row.cells[:2] == ('Service baseline', 'Limited'))
+            app.query_one('#grid-5', DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertEqual('Service baseline', app.screen.heading)
+            self.assertEqual(('worker.service / failure reports', '1 vs 0 per 2 min', 'Limited'),
+                             app.screen.entries[0].cells)
+            await pilot.press('enter')
+            self.assertIsInstance(app.screen, DetailDialog)
+            await pilot.click('#baseline-records')
+            self.assertIsInstance(app.screen, RecordsDialog)
+            self.assertEqual('c' * 32, app.screen.records[0]['unit_metadata']['INVOCATION_ID'])
+
+    async def test_process_baseline_shows_comparable_days_and_incident_recording(self):
+        from dataclasses import replace
+        from tests.test_component_baselines import process_investigation
+        from tests.test_workload_baselines import PAST_DATES
+
+        app = self.app()
+        app.session.settings = replace(app.session.settings, investigation_mode='period')
+        app.snapshots[5] = process_investigation()
+        async with app.run_test(size=(75, 30)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot, lambda: app.page == 5 and bool(app.entries.get(5)))
+            index = next(i for i, row in enumerate(app.entries[5]) if row.cells[0] == 'Process baseline')
+            app.query_one('#grid-5', DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertEqual('Process baseline', app.screen.heading)
+            first = app.screen.entries[0]
+            self.assertEqual(('private-process / CPU', '60 vs 5 % CPU', 'Limited'), first.cells)
+            self.assertEqual(', '.join(PAST_DATES), first.detail['Matched dates'])
+            self.assertIn('Check the process workload', first.detail['First check'])
+            self.assertTrue(first.navigation['baseline_records'][0]['extended']['process_details'])
+
+    async def test_service_resources_opens_cgroup_sample_and_original_invocation_evidence(self):
+        from dataclasses import replace
+        from faultlens.textual_app import RecordsDialog
+        from tests.test_service_resources import INVOCATION, investigation
+
+        app = self.app()
+        app.session.settings = replace(app.session.settings, investigation_mode='period')
+        app.snapshots[5] = investigation()
+        async with app.run_test(size=(85, 30)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot, lambda: app.page == 5 and bool(app.entries.get(5)))
+            index = next(i for i, row in enumerate(app.entries[5]) if row.cells[0] == 'Service resources')
+            app.query_one('#grid-5', DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertEqual('Service resources', app.screen.heading)
+            self.assertEqual(('worker.service / CPU', '60 vs 5 % CPU', 'Limited'), app.screen.entries[0].cells)
+            self.assertEqual(INVOCATION, app.screen.entries[0].detail['Invocation'])
+            self.assertEqual('Supported', app.screen.entries[1].cells[2])
+            await pilot.press('enter')
+            await pilot.click('#baseline-records')
+            self.assertIsInstance(app.screen, RecordsDialog)
+            self.assertEqual('available', app.screen.records[0]['extended']['cgroups']['state'])
+            self.assertEqual(INVOCATION, app.screen.records[2]['unit_metadata']['_SYSTEMD_INVOCATION_ID'])
+
+    async def test_direct_cgroup_deviations_open_when_process_membership_is_missing(self):
+        from dataclasses import replace
+        from tests.test_direct_cgroup_baselines import direct_investigation
+
+        app = self.app()
+        app.session.settings = replace(app.session.settings, investigation_mode='period')
+        app.snapshots[5] = direct_investigation(no_processes=True, missing_pids=True)
+        async with app.run_test(size=(90, 30)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot, lambda: app.page == 5 and bool(app.entries.get(5)))
+            index = next(i for i, row in enumerate(app.entries[5]) if row.cells[0] == 'Service resources')
+            app.query_one('#grid-5', DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertEqual('Service resources', app.screen.heading)
+            cpu = next(row for row in app.screen.entries if row.cells[0] == 'worker.service / cgroup CPU')
+            self.assertEqual(('50 vs 5 % CPU', 'Limited'), cpu.cells[1:])
+            self.assertEqual('Atop cgroup counters (CGR)', cpu.detail['Measurement source'])
+            self.assertIn('Process workload was unverified', cpu.detail['Reference match'])
+            unit = next(row for row in app.screen.entries if row.cells[0] == 'worker.service')
+            self.assertEqual('Cgroup metrics available', unit.cells[1])
+            self.assertEqual('Process membership unavailable', unit.detail['Process coverage'])
+
+    async def test_invocation_resources_opens_before_after_values_and_uncertain_interval_evidence(self):
+        from dataclasses import replace
+        from faultlens.textual_app import RecordsDialog
+        from tests.test_invocation_resources import NEW, OLD, investigation
+
+        app = self.app()
+        app.session.settings = replace(app.session.settings, investigation_mode='period')
+        app.snapshots[5] = investigation()
+        async with app.run_test(size=(90, 32)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot, lambda: app.page == 5 and bool(app.entries.get(5)))
+            index = next(i for i, row in enumerate(app.entries[5]) if row.cells[0] == 'Service resources')
+            app.query_one('#grid-5', DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertEqual('Before and after restart', app.screen.entries[0].cells[0])
+            await pilot.press('enter')
+            self.assertEqual('Before and after restart', app.screen.heading)
+            self.assertEqual('worker.service', app.screen.entries[0].cells[0])
+            await pilot.press('enter')
+            self.assertEqual('worker.service', app.screen.heading)
+            reading = next(row for row in app.screen.entries if row.cells[0] == 'cgroup CPU')
+            self.assertEqual(('5 vs 50 % CPU', 'Limited'), reading.cells[1:])
+            self.assertEqual((OLD, NEW), (reading.detail['Before invocation'], reading.detail['After invocation']))
+            index = next(i for i, row in enumerate(app.screen.entries) if row.cells[0].startswith('Boundary |'))
+            self.assertEqual('Uncertain', app.screen.entries[index].cells[2])
+            app.screen.query_one(DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            await pilot.click('#baseline-records')
+            self.assertIsInstance(app.screen, RecordsDialog)
+            self.assertTrue(any(row.get('unit_metadata') for row in app.screen.records))
+
+    async def test_restart_recovery_shows_returned_deviation_and_service_journal(self):
+        from dataclasses import replace
+        from tests.test_restart_recovery import investigation
+
+        app = self.app()
+        app.session.settings = replace(app.session.settings, investigation_mode='period')
+        app.snapshots[5] = investigation((5, 5, 48))
+        async with app.run_test(size=(90, 32)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot, lambda: app.page == 5 and bool(app.entries.get(5)))
+            index = next(i for i, row in enumerate(app.entries[5]) if row.cells[0] == 'Service resources')
+            app.query_one('#grid-5', DataTable).move_cursor(row=index)
+            await pilot.press('enter', 'enter', 'enter')
+            self.assertEqual('worker.service', app.screen.heading)
+            self.assertEqual(('Recovery after restart', 'Resource deviation returned', 'Open details'),
+                             app.screen.entries[0].cells)
+            await pilot.press('enter')
+            self.assertEqual('Recovery after restart', app.screen.heading)
+            self.assertIn('Resource deviation returned', str(app.screen.query('.hint').first().render()))
+            cpu = next(row for row in app.screen.entries if row.cells[0] == 'cgroup CPU')
+            journal = next(row for row in app.screen.entries if row.cells[0] == 'Service journal')
+            self.assertEqual(('Returned', 'Limited'), cpu.cells[1:])
+            self.assertIn('First return observed (UTC)', cpu.detail)
+            self.assertEqual('Start reported', journal.cells[1])
+            self.assertIn('Application functionality', journal.detail['Limits'])
+
+    async def test_application_response_opens_retained_health_evidence_in_investigate(self):
+        from dataclasses import replace
+        from faultlens.textual_app import RecordsDialog
+        from tests.test_application_health import investigation
+
+        app = self.app()
+        app.session.settings = replace(app.session.settings, investigation_mode='period')
+        app.snapshots[5] = investigation(targeted=[(150, {'path': '/readyz'})])
+        async with app.run_test(size=(90, 32)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot, lambda: app.page == 5 and bool(app.entries.get(5)))
+            index = next(i for i, row in enumerate(app.entries[5]) if row.cells[0] == 'Service resources')
+            app.query_one('#grid-5', DataTable).move_cursor(row=index)
+            await pilot.press('enter', 'enter', 'enter', 'enter')
+            self.assertEqual('Recovery after restart', app.screen.heading)
+            self.assertEqual(('Application response', 'Health endpoint responded', ''), app.screen.entries[0].cells)
+            await pilot.press('enter')
+            self.assertIn('HTTP 200', str(app.screen.query('Static').last().render()))
+            self.assertFalse(list(app.screen.query('#local-http-check')))
+            await pilot.click('#baseline-records')
+            self.assertIsInstance(app.screen, RecordsDialog)
+            self.assertEqual(200, app.screen.records[0]['http_response']['status'])
+
+    async def test_local_http_check_requires_explicit_run_and_preserves_journal_assessment(self):
+        from dataclasses import replace
+        from unittest.mock import AsyncMock
+        from faultlens.textual_app import LocalHttpDialog
+        from tests.test_application_health import investigation
+        from tests.test_invocation_resources import NEW, case_from
+
+        endpoint = 'http://localhost:8080/health'
+        app = self.app()
+        app.session.settings = replace(app.session.settings, investigation_mode='period')
+        report = investigation()
+        app.snapshots[5] = report
+        original = copy.deepcopy(case_from(report)['recovery_assessment']['application'])
+        boot = original['probe_target']['boot_id']
+        identity = {'unit': 'worker.service', 'pid': 42, 'invocation_id': NEW, 'boot_id': boot,
+                    'manager_confirmed': True, 'reason': 'Observed systemd main process.'}
+        probe = AsyncMock(return_value={'endpoint': endpoint, 'status': 204, 'state': 'response',
+                                         'checked_at_us': 1_760_000_000_000_000, 'identity': identity})
+        with patch('faultlens.local_http.check', probe):
+            async with app.run_test(size=(90, 32)) as pilot:
+                app.select_page(5)
+                await self.wait_until(pilot, lambda: app.page == 5 and bool(app.entries.get(5)))
+                index = next(i for i, row in enumerate(app.entries[5]) if row.cells[0] == 'Service resources')
+                app.query_one('#grid-5', DataTable).move_cursor(row=index)
+                await pilot.press('enter', 'enter', 'enter', 'enter', 'enter')
+                history = app.screen
+                self.assertIsInstance(history, DetailDialog)
+                await pilot.click('#local-http-check')
+                self.assertIsInstance(app.screen, LocalHttpDialog)
+                await pilot.press('escape')
+                self.assertIs(app.screen, history)
+                probe.assert_not_awaited()
+
+                await pilot.click('#local-http-check')
+                field = app.screen.query_one('#http-endpoint', Input)
+                result = app.screen.query_one('#http-result', Static)
+                run = app.screen.query_one('#run-http-check')
+                field.value = 'http://external.test/health'
+                await pilot.click('#run-http-check')
+                self.assertIn('loopback', str(result.render()))
+                probe.assert_not_awaited()
+                await self.wait_until(pilot, lambda: not run.has_class('-active'))
+
+                field.value = endpoint
+                field.focus()
+                await pilot.press('enter')
+                probe.assert_not_awaited()
+                self.assertIs(app.screen.focused, run)
+                await pilot.press('enter')
+                await self.wait_until(pilot, lambda: 'HTTP 204' in str(result.render()))
+                probe.assert_awaited_once_with(endpoint)
+                self.assertIn('Same invocation', str(result.render()))
+                self.assertIn(NEW, str(result.render()))
+                self.assertIn('unverified', str(result.render()))
+                await pilot.press('escape')
+                self.assertIs(app.screen, history)
+                self.assertEqual(original, case_from(report)['recovery_assessment']['application'])
+
     async def test_copy_raw_evidence_and_table_row(self):
         app=self.app()
         async with app.run_test(size=(100,30)) as pilot:

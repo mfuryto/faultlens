@@ -70,7 +70,7 @@ def validate_row(label, fields):
     return fields
 
 
-def normalize(rows, *, reset, interval, hz, page):
+def normalize(rows, *, reset, interval, hz, page, allow_missing_process_halves=False):
     disks, networks, processes, seen = [], [], {}, set()
     upper = None
     for label, fields in rows:
@@ -109,11 +109,14 @@ def normalize(rows, *, reset, interval, hz, page):
             if label == 'PRM' and int(fields[3]) != page:
                 raise ValueError('Inconsistent process page units')
             processes.setdefault(identity, {})[label] = fields
-    if upper is None or any(set(value) != {'PRC', 'PRM'} for value in processes.values()):
+    incomplete = sum(set(value) != {'PRC', 'PRM'} for value in processes.values())
+    if upper is None or (incomplete and not allow_missing_process_halves):
         raise ValueError('Incomplete extended resource sample')
     count, threads, exited, cpu_ticks, resident, swap, faults = 0, 0, 0, 0, 0, 0, 0
     details = []
     for pid, value in processes.items():
+        if set(value) != {'PRC', 'PRM'}:
+            continue  # The CGR sample is usable; an incomplete process row is not a measurement.
         cpu, memory = value['PRC'], value['PRM']
         if (cpu[2] != memory[2] or cpu[12] != memory[15] or cpu[13] != memory[16]
                 or cpu[1] != memory[1]):
@@ -143,7 +146,8 @@ def normalize(rows, *, reset, interval, hz, page):
                 'network_protocols': None, 'processes': None, 'process_details': details}
     return {'state': 'available', 'disks': disks, 'interfaces': networks, 'network_protocols': upper,
             'processes': {'reported_processes': count, 'excluded_thread_rows': threads,
-                'state': 'available' if processes else 'no_process_rows_reported',
+                'state': 'partial' if incomplete else 'available' if processes else 'no_process_rows_reported',
+                'incomplete_process_rows': incomplete,
                 'reported_exited_processes': exited, 'cpu_seconds': round(cpu_ticks / hz, 6),
                 'resident_bytes_sum_snapshot': resident, 'swap_bytes_sum_snapshot': swap,
                 'major_page_faults': faults, 'coverage': 'reported_rows_only'},
