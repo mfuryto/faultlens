@@ -107,7 +107,8 @@ async def workspace_check():
 
 
 def resource_checks(capture):
-    for driver,timeout in (('benchmark',25),('vps_acceptance',30)):
+    # The outer watchdog covers dozens of subprocesses. Each driver enforces its own budgets.
+    for driver,timeout in (('benchmark',55),('vps_acceptance',50)):
         wrapper=HOME/(driver+'-installed.py')
         wrapper.write_text("""import sys
 sys.dont_write_bytecode=True
