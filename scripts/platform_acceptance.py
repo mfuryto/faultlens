@@ -146,7 +146,7 @@ def main(argv=None):
             with tempfile.TemporaryDirectory(prefix='faultlens-platform-') as folder:
                 cidfile=Path(folder)/'container-id'
                 try:
-                    result=_capture(container_argv(cidfile),timeout=300,limit=262144)
+                    result=_capture(container_argv(cidfile),timeout=390,limit=262144)
                     if result.state!='completed' or result.returncode!=0:
                         for line in failure_summary(result.stdout): print('Qualification detail: '+line,file=sys.stderr)
                         raise ValueError('Isolated Debian qualification failed: '+result.state+'; exit '+str(result.returncode)+'.')

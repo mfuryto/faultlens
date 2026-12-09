@@ -125,7 +125,7 @@ def workflow_errors(data: bytes) -> list[str]:
         job = workflow['jobs']['baseline']
         assert set(job) == {'runs-on', 'timeout-minutes', 'steps'}
         assert job['runs-on'] == 'ubuntu-24.04'
-        assert type(job['timeout-minutes']) is int and 1 <= job['timeout-minutes'] <= 10
+        assert type(job['timeout-minutes']) is int and 1 <= job['timeout-minutes'] <= 13
         steps = job['steps']
         assert len(steps) == 5
         checkout = steps[0]

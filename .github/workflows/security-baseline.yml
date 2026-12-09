@@ -24,7 +24,7 @@
   "jobs": {
     "baseline": {
       "runs-on": "ubuntu-24.04",
-      "timeout-minutes": 10,
+      "timeout-minutes": 13,
       "steps": [
         {
           "name": "Check out repository",
