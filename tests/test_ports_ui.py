@@ -17,6 +17,39 @@ class PortWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(4):
             while not condition():await pilot.pause(.01)
 
+    async def test_file_proposal_compares_ports_on_the_retained_snapshot(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from textual.widgets import Input
+        from tests.test_firewall_simulation import edit, flow, simulation_runner, verdict
+
+        data=collect(simulation_runner([[{'accept':None}]]))
+        calls=[]
+        async def collector():
+            calls.append('read')
+            return data
+
+        app=FaultlensApp(initial_collect=False,ports_collector=collector)
+        with TemporaryDirectory() as folder:
+            path=Path(folder)/'forslag-ø.json'
+            path.write_text(json.dumps({'flows':[flow(),flow('Web',port=443)],
+                                       'edits':[edit(before=1,rule=verdict('drop'))]}))
+            async with app.run_test(size=(110,36)) as pilot:
+                await pilot.pause(.01)
+                app.push_screen(PortsDialog())
+                dialog=app.screen
+                await self.ready(pilot,lambda:dialog.report is not None)
+                await pilot.click('#ports-simulate')
+                app.screen.query_one('#value',Input).value=str(path)
+                await pilot.press('enter')
+                await self.ready(pilot,lambda:isinstance(app.screen,SourceDialog))
+                self.assertEqual(('SSH','Allowed','Blocked','Newly blocked by nftables INPUT'),
+                                 app.screen.entries[0].cells)
+                self.assertEqual(('Web','Allowed','Allowed','Same nftables INPUT verdict'),
+                                 app.screen.entries[1].cells)
+                self.assertEqual(['read'],calls)
+
     async def test_port_list_reports_actual_input_decisions_with_external_scope_separate(self):
         from tests.test_input_policy import runner,match
         data=collect(runner([[match('dport',22),{'accept':None}]]))

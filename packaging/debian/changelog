@@ -1,3 +1,18 @@
+faultlens (1.3.0~rc2) unstable; urgency=medium
+
+  * Prioritize incident evidence and link supported changes to exact failures.
+  * Add a retained before-and-after service investigation.
+
+ -- mfuryto <34251082+mfuryto@users.noreply.github.com>  Wed, 09 Dec 2026 00:00:00 +0000
+
+faultlens (1.3.0~rc1) unstable; urgency=medium
+
+  * Add scoped incident evidence, root-cause comparisons and historical changes.
+  * Add local NAT and forwarding simulation with hairpin and VLAN analysis.
+  * Add Firewalld runtime policies, rich rules and service definitions.
+
+ -- mfuryto <34251082+mfuryto@users.noreply.github.com>  Wed, 09 Dec 2026 00:00:00 +0000
+
 faultlens (1.2.2) stable; urgency=medium
 
   * Add terminal text and table row copying.

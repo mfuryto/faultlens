@@ -161,3 +161,66 @@ def fail2ban_status(raw,jail=None):
             if re.fullmatch('[0-9]{1,12}',value) is None:raise ValueError('Invalid jail counter')
             fields[key.lower().replace(' ','_')]=int(value)
     return dict(fields,jail=jail,original=raw,count_list_consistent=fields['currently_banned']==len(fields['banned_addresses']))
+
+FIREWALLD_ZONE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
+FIREWALLD_INTERFACE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:-]{0,14}')
+FIREWALLD_IPSET = re.compile(r'ipset:[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}')
+FIREWALLD_MAC = re.compile(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}')
+
+
+def firewalld_default_zone(raw):
+    tokens = shlex.split(raw)
+    if len(tokens) != 2 or tokens[0] != 's' or not FIREWALLD_ZONE.fullmatch(tokens[1]):
+        raise ValueError('Invalid Firewalld default zone')
+    return {'zone': tokens[1], 'original': raw}
+
+
+def firewalld_binding(value):
+    if FIREWALLD_IPSET.fullmatch(value):
+        return 'ipset'
+    if FIREWALLD_MAC.fullmatch(value):
+        return 'MAC'
+    if '%' in value:
+        raise ValueError('Unsupported Firewalld source binding')
+    address = ipaddress.ip_interface(value)
+    return f'IPv{address.version}'
+
+
+def firewalld_active_zones(raw):
+    # busctl terse output encodes arrays and dictionaries with a leading element count.
+    tokens = iter(shlex.split(raw))
+
+    def count(limit):
+        value = next(tokens, '')
+        if not re.fullmatch(r'[0-9]{1,3}', value) or int(value) > limit:
+            raise ValueError('Unsupported Firewalld collection length')
+        return int(value)
+
+    if next(tokens, '') != 'a{sa{sas}}':
+        raise ValueError('Unexpected Firewalld active-zone signature')
+    zones = {}
+    for _ in range(count(64)):
+        name = next(tokens, '')
+        if not FIREWALLD_ZONE.fullmatch(name) or name in zones:
+            raise ValueError('Invalid or duplicate Firewalld zone')
+        bindings = {}
+        for _ in range(count(2)):
+            key = next(tokens, '')
+            if key not in ('interfaces', 'sources') or key in bindings:
+                raise ValueError('Unsupported Firewalld binding kind')
+            values = [next(tokens, '') for _ in range(count(128))]
+            if any(not value or len(value) > 128 for value in values):
+                raise ValueError('Invalid Firewalld binding')
+            if key == 'interfaces':
+                if any(not FIREWALLD_INTERFACE.fullmatch(value) for value in values):
+                    raise ValueError('Unsupported Firewalld interface')
+                bindings[key] = values
+            else:
+                bindings[key] = [{'value': value, 'kind': firewalld_binding(value)} for value in values]
+        if not any(bindings.values()):
+            raise ValueError('Active Firewalld zone lacks bindings')
+        zones[name] = {'name': name, 'interfaces': bindings.get('interfaces', []),
+                       'sources': bindings.get('sources', [])}
+    if next(tokens, None) is not None:
+        raise ValueError('Trailing Firewalld reply data')
+    return {'zones': list(zones.values()), 'original': raw}

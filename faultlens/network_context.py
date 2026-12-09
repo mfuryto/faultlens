@@ -33,11 +33,11 @@ def address(value,family):
     return value
 
 
-def documents(raw):
+def documents(raw, *, max_rows=256):
     if len(raw.encode('utf-8'))>262144:raise ValueError('Network context size bound')
     data=json.loads(raw,object_pairs_hook=unique_object,parse_constant=reject_constant)
     bounded_structure(data)
-    if not isinstance(data,list) or len(data)>256 or any(not isinstance(row,dict) for row in data):
+    if not isinstance(data,list) or len(data)>max_rows or any(not isinstance(row,dict) for row in data):
         raise ValueError('Network context row bound')
     return data
 
@@ -83,6 +83,46 @@ def routes(raw,family):
             text(hop.get('dev',''),64)
             if 'gateway' in hop:address(hop['gateway'],family)
         row['address_family']=family
+    return rows
+
+
+def routing_rules(raw):
+    rows = documents(raw)
+    for row in rows:
+        priority = row['priority']
+        if type(priority) is not int or not 0 <= priority <= 0xFFFFFFFF:
+            raise ValueError('Unsupported policy rule priority')
+        for key in row:
+            text(key, 64)
+        if 'table' in row:
+            table = row['table']
+            if type(table) is not int:
+                if not text(table, 64):
+                    raise ValueError('Empty policy table')
+    return rows
+
+
+def ethernet_address(value):
+    """Return a canonical unicast Ethernet address when the format is usable."""
+    if not isinstance(value, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', value):
+        return None
+    if int(value[:2], 16) & 1 or value == '00:00:00:00:00:00':
+        return None
+    return value.lower()
+
+
+def neighbors(raw, family, *, max_rows=256):
+    rows = documents(raw, max_rows=max_rows)
+    for row in rows:
+        row['dst'] = str(ipaddress.ip_address(address(row['dst'], family)))
+        if 'dev' in row:
+            text(row['dev'], 64)
+        if row.get('lladdr') is not None:
+            text(row['lladdr'], 128)
+        states = row.get('state', [])
+        if not isinstance(states, list) or len(states) > 8:
+            raise ValueError('Unsupported neighbor state')
+        row['state'] = [text(value, 32).upper() for value in states]
     return rows
 
 

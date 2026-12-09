@@ -118,7 +118,10 @@ class DetailDialog(ModalScreen):
             with VerticalScroll(): yield Static(Text(detail_text(self.entry.detail or {})),markup=False)
             with ActionBar(classes='buttons'):
                 yield Button('Original',id='original')
-                if self.entry.kind=='finding': yield Button('Records',id='references')
+                if self.entry.kind in {'finding','root_cause_hypothesis','system_change_record'}: yield Button('Records',id='references')
+                case = (self.entry.navigation or {}).get('case', {})
+                if (case.get('component') or '').endswith('.service'):
+                    yield Button('Check after fix', id='check-after-fix')
                 if self.entry.kind=='service_message': yield Button('Context',id='service-context',variant='primary')
                 if self.entry.kind=='socket':yield Button('Reported owners',id='socket-owners')
                 if self.entry.kind=='network_issue':
@@ -195,7 +198,26 @@ class DetailDialog(ModalScreen):
             self.app.start_investigation('period',start=window[0],end=window[1],preserve_anchor=True)
         elif event.button.id=='original': self.action_original()
         elif event.button.id=='position': self.action_position()
-        elif event.button.id=='references': self.app.push_screen(RecordsDialog(self.data,self.entry.original))
+        elif event.button.id == 'check-after-fix':
+            import time
+            case = self.entry.navigation['case']
+            now = int(time.time() * 1_000_000)
+            def check(since, until):
+                period = {'since_us': since, 'until_us': until}
+                entry = Entry((case['component'],), {'unit': case['component']}, kind='service',
+                              navigation={'verification': case, 'period': period})
+                self.app.push_screen(ServiceDialog(entry, self.data))
+
+            self.app.push_screen(PeriodDialog('', str(now), check, after=case['realtime_us']))
+        elif event.button.id=='references':
+            if self.entry.kind=='system_change_record':
+                from .system_changes import original_records
+                self.app.push_screen(RecordsDialog(self.data,records=original_records(self.data,self.entry.original)))
+            elif self.entry.kind=='root_cause_hypothesis':
+                from .root_cause import original_records
+                self.app.push_screen(RecordsDialog(self.data,records=original_records(self.data,self.entry.original)))
+            else:
+                self.app.push_screen(RecordsDialog(self.data,self.entry.original))
         elif event.button.id=='socket-owners':
             self.app.push_screen(SourceDialog(Entry(('Reported owners',),{'state':self.entry.original.get('owner_state','not_established'),'rows':self.entry.original.get('owners',[])},kind='socket_owners'),self.data))
         elif event.button.id=='network-records':
@@ -254,6 +276,7 @@ class ServiceDialog(ModalScreen):
         super().__init__(); self.entry=entry; self.data=data
         self.report=None; self.collection_task=None
         self.period={}
+        self.scope_error=False
 
     def compose(self):
         with Vertical(classes='dialog'):
@@ -269,15 +292,42 @@ class ServiceDialog(ModalScreen):
             with ActionBar(classes='buttons'):yield Button('Evidence',id='service-evidence',disabled=True)
 
     def on_mount(self):
+        if (self.entry.navigation or {}).get('verification'):
+            self.period = dict(self.entry.navigation['period'])
+            self.action_retry()
+            return
         settings=self.app.session.settings
-        if settings.investigation_mode=='period' and settings.since_us and settings.until_us:
-            self.period=dict(since_us=int(settings.since_us),until_us=int(settings.until_us))
+        context=(self.data or {}).get('inquiry_context')
+        if context is None:
+            snapshot=self.data if (self.data or {}).get('command')=='investigate' else self.app.snapshots.get(5)
+            if snapshot and snapshot.get('command')=='investigate' and (
+                    snapshot is self.data or self.app.snapshot_options.get(5)==asdict(settings)):
+                boot=snapshot['boot_filter']
+                context=dict(mode=snapshot['mode'],requested_window=snapshot['requested_window'],
+                    requested_boot_filter=boot['requested'],resolved_boot_filter=boot['resolved'])
+        if context is not None:
+            window=context['requested_window']
+            if window['since_realtime_us'] is not None:
+                self.period=dict(since_us=window['since_realtime_us'],until_us=window['until_realtime_us'])
+            boot_id=context['resolved_boot_filter']
+            if boot_id: self.period['boot_id']=boot_id
+            self.scope_error=not boot_id and (context['requested_boot_filter'] is not None or context['mode']=='before-restart')
+        elif settings.investigation_mode:
+            if settings.investigation_mode=='period' and settings.since_us and settings.until_us:
+                self.period=dict(since_us=int(settings.since_us),until_us=int(settings.until_us))
+            if len(settings.boot_selector)==32: self.period['boot_id']=settings.boot_selector
+            self.scope_error=(bool(settings.boot_selector) and 'boot_id' not in self.period
+                              or settings.investigation_mode=='before-restart' and not settings.boot_selector)
         self.action_retry()
 
     def action_retry(self):
         if self.collection_task is not None: return
+        if self.scope_error:
+            self.query_one('#service-explanation',Static).update(
+                'Selected boot is unresolved. Collect the Investigate inquiry first. No wider journal query was run.')
+            return
         self.report=None
-        self.query_one('#service-explanation',Static).update('Loading current service status and '+('unit logs for the Investigate period...' if self.period else 'current-boot unit logs...'))
+        self.query_one('#service-explanation',Static).update('Loading current service status and '+('unit logs for the Investigate scope...' if self.period else 'current-boot unit logs...'))
         for name in ('service-messages','service-logs','service-original','service-evidence'): self.query_one('#'+name,Button).disabled=True
         self.collection_task=asyncio.create_task(self.load_service())
 
@@ -285,7 +335,12 @@ class ServiceDialog(ModalScreen):
         try:
             from .service import view
             value=await self.app.service_collector(self.entry.original['unit'],**self.period)
-            explanation=Text(detail_text(view(value)))
+            content = view(value)
+            if baseline := (self.entry.navigation or {}).get('verification'):
+                from .service_diagnostics import after_fix
+                value['verification'] = after_fix(value, baseline)
+                content = {**value['verification'], **content}
+            explanation=Text(detail_text(content))
             self.query_one('#service-explanation',Static).update(explanation)
             self.report=value
             self.query_one('#service-messages',Button).disabled=not value['journal_records']
@@ -319,7 +374,8 @@ class ServiceDialog(ModalScreen):
         elif event.button.id=='service-original': self.action_original()
         elif event.button.id=='service-evidence' and self.report is not None:
             from .service import view
-            entry=Entry((self.report['unit']+' — retained service messages',),self.report,view(self.report),'service_messages')
+            entry=Entry((self.report['unit']+' — retained service messages',),self.report,
+                        {**self.report.get('verification', {}), **view(self.report)},'service_messages')
             self.app.show_evidence(entry,self.report)
         else: self.dismiss()
 
@@ -419,6 +475,7 @@ class SshStatisticsDialog(ModalScreen):
             if key=='external':
                 from .port_presentation import external_check
                 self.app.push_screen(DetailDialog(Entry(('External verification',),None,external_check()),self.report))
+            elif key=='simulate':self.open_simulation()
             elif key=='records':self.app.push_screen(RecordsDialog(self.report,records=self.report['records']))
             elif key=='evidence':self.app.show_evidence(Entry((self.report_heading,),self.report,self.report_view(),self.report_kind),self.report)
             else:self.app.push_screen(SourceDialog(Entry((self.report_heading+' / '+key,),self.report,self.report_view(),self.domain+'_'+key),self.report))
@@ -442,11 +499,22 @@ class PortsDialog(SshStatisticsDialog):
     time_windows=False;domain='ports';report_heading='Port accessibility'
     snapshot_key='ports_snapshot';collector_key='ports_collector';report_kind='ports_report'
     groups=((('Ports','listeners'),('Forwarding','translations'),('Sources','sources')),
-            (('External check','external'),('Original','original'),('Evidence','evidence')))
+            (('External check','external'),('Simulate','simulate'),('Original','original'),('Evidence','evidence')))
 
     def report_view(self):
         from .port_presentation import view
         return view(self.report)
+
+    def open_simulation(self):
+        def open_proposal(path):
+            from .firewall_simulation import read_proposal, simulate
+
+            result=simulate(self.report,read_proposal(path))
+            entry=Entry(('Firewall simulation',),result,kind='firewall_simulation')
+            self.app.call_later(self.app.push_screen,SourceDialog(entry,result))
+
+        self.app.push_screen(ValueDialog('Firewall proposal JSON file','',open_proposal,
+                                         file_input=True))
 
 
 class RecordsDialog(ModalScreen):
@@ -471,7 +539,14 @@ class RecordsDialog(ModalScreen):
                 metadata=record.get('metadata',{})
                 text=utc(record['reference'].get('realtime_us'))+' | '+str(metadata.get('comm',''))+' | PID '+str(metadata.get('pid',''))
                 if record.get('reported_local_time'):text='Reported local '+record['reported_local_time']+' | timezone / boot unverified'
+                if metadata.get('kernel_device'): text+=' | Block device '+metadata['kernel_device']
+                if metadata.get('reported_errno'): text+=' | Reported errno '+str(metadata['reported_errno'])
                 yield Static(literal(text),markup=False)
+                units=record.get('unit_metadata',{})
+                if units:
+                    yield Static(literal('Reported systemd fields | '+' | '.join(key+'='+value for key,value in units.items())),markup=False)
+                if record.get('rejected_unit_metadata'):
+                    yield Static(literal('Invalid systemd fields omitted | '+', '.join(record['rejected_unit_metadata'])),markup=False)
                 yield Static(literal(record['message']),markup=False)
                 if record.get('observation'):yield Static(literal(record['observation']['meaning']),markup=False)
             else:
@@ -529,6 +604,13 @@ class SourceDialog(ModalScreen):
             yield Static(literal(self.heading),classes='dialog-title')
             state=self.entry.original.get('state','retained') if isinstance(self.entry.original,dict) else 'retained report group'
             hint='Source state: '+str(state)+' | Bounded evidence; no complete-health verdict'
+            if self.entry.kind=='atop' and self.entry.original.get('recordings'):
+                labels={'recording_missing':'recording missing','atop_tool_missing':'Atop unavailable',
+                        'recording_permission_denied':'access denied','no_samples_in_window':'no samples',
+                        'combined_replay_limit':'replay limit reached'}
+                dates=[row['date']+' '+('retained' if row['state']=='available' else
+                       labels.get(row['reason'],'replay unavailable')) for row in self.entry.original['recordings']]
+                hint=' | '.join(dates)+' | s explains coverage'
             if self.entry.kind=='ports_listeners':hint='Collected INPUT policy for new TCP/UDP flows; open a port for conditions and source coverage. Internet reachability has not been tested.'
             yield Static(literal(hint),classes='hint')
             yield DataTable(id='source-table',cursor_type='row',zebra_stripes=True)
@@ -609,19 +691,23 @@ class PeriodDialog(ModalScreen):
     """Apply both explicit time boundaries atomically; invalid edits save nothing."""
     BINDINGS=[Binding('escape','cancel','Cancel')]
 
-    def __init__(self,start,end,callback):
+    def __init__(self,start,end,callback,*,after=None):
         super().__init__();self.start,self.end,self.callback=start,end,callback
+        self.after = after
 
     def compose(self):
         from .time_window import display,HELP
         with Vertical(classes='edit-dialog'):
-            yield Static('Investigate a selected period — boot filter optional',classes='dialog-title',markup=False)
+            title = ('Check after fix — start after your change' if self.after is not None
+                     else 'Investigate a selected period — boot filter optional')
+            yield Static(title,classes='dialog-title',markup=False)
             yield Static(HELP,markup=False)
             yield Input(value=display(self.start) if self.start else '',placeholder='Start with timezone',id='period-start',max_length=64)
             yield Input(value=display(self.end) if self.end else '',placeholder='End with timezone',id='period-end',max_length=64)
             yield Static('Both boundaries are required. Enter applies the complete range.',id='period-validation',markup=False)
             with ActionBar(classes='buttons'):
-                yield Button('Investigate period',id='period-apply',variant='primary')
+                yield Button('Check later period' if self.after is not None else 'Investigate period',
+                             id='period-apply',variant='primary')
                 yield Button('Cancel',id='period-cancel')
 
     def on_mount(self):self.query_one('#period-start',Input).focus()
@@ -635,6 +721,9 @@ class PeriodDialog(ModalScreen):
             validate_window(start,end)
         except (ValueError,argparse.ArgumentTypeError):
             self.query_one('#period-validation',Static).update('Use valid start/end with explicit timezone; start must not exceed end. Nothing was saved.')
+            return
+        if self.after is not None and start <= self.after:
+            self.query_one('#period-validation',Static).update('Choose a start after the retained incident and your change.')
             return
         self.dismiss();self.callback(start,end)
     def on_input_submitted(self,event):
@@ -650,19 +739,22 @@ class PeriodDialog(ModalScreen):
 class ValueDialog(ModalScreen):
     BINDINGS=[Binding('escape','cancel','Cancel')]
 
-    def __init__(self,label,value,callback,*,persistent=False):
+    def __init__(self,label,value,callback,*,persistent=False,file_input=False):
         super().__init__(); self.label_text=label; self.value=str(value); self.callback=callback; self.persistent=persistent
+        self.file_input=file_input
 
     def compose(self):
         with Vertical(classes='edit-dialog'):
             yield Static(literal(self.label_text),classes='dialog-title')
-            yield Input(value=self.value,max_length=64,id='value')
+            yield Input(value=self.value,max_length=4096 if self.file_input else 64,id='value')
             if self.label_text in {'Incident start (date/time)','Incident end (date/time)'}:
                 from .time_window import HELP
                 yield Static(HELP,markup=False)
-            yield Static('Enter applies and saves preferences; Esc cancels.' if self.persistent else 'Session only. Enter applies; Esc cancels.',id='validation',markup=False)
+            hint=('Enter reads the proposal and compares it with the retained firewall snapshot.' if self.file_input else
+                  'Enter applies and saves preferences; Esc cancels.' if self.persistent else 'Session only. Enter applies; Esc cancels.')
+            yield Static(hint,id='validation',markup=False)
             with ActionBar(classes='buttons'):
-                yield Button('Apply',id='apply',variant='primary'); yield Button('Cancel',id='cancel')
+                yield Button('Simulate' if self.file_input else 'Apply',id='apply',variant='primary'); yield Button('Cancel',id='cancel')
 
     def on_mount(self): self.query_one(Input).focus()
     def action_cancel(self): self.dismiss()
@@ -674,11 +766,14 @@ class ValueDialog(ModalScreen):
 
     def apply(self):
         value=self.query_one(Input).value
-        if any(not 32<=ord(c)<=126 for c in value):
+        if self.file_input and not value.isprintable():
+            self.query_one('#validation',Static).update('Enter a local proposal file path.'); return
+        if not self.file_input and any(not 32<=ord(c)<=126 for c in value):
             self.query_one('#validation',Static).update('Use printable ASCII; original evidence is never changed.'); return
         try: self.callback(value)
-        except (ValueError,argparse.ArgumentTypeError):
-            self.query_one('#validation',Static).update('Invalid value; previous setting retained.'); return
+        except (ValueError,argparse.ArgumentTypeError) as error:
+            message=str(error) if self.file_input else 'Invalid value; previous setting retained.'
+            self.query_one('#validation',Static).update(literal(message)); return
         self.dismiss()
 
 
@@ -688,12 +783,11 @@ class FaultlensApp(App):
     ENABLE_COMMAND_PALETTE=False
     CSS='''
     Screen { background: $surface; }
-    #status-line { height: 1; padding: 0 1; background: $boost; }
+    #status-line { height: 1; padding: 0 1; background: $boost; color: $text-muted; }
+    #operation-notice { height: 1; padding: 0 1; }
     TabPane { padding: 0 1; }
-    .summary { height: auto; max-height: 4; color: $text-muted; }
-    .current-summary { max-height: 6; }
-    .incident-summary { max-height: 8; }
-    .selected-evidence { height: 7; max-height: 9; background: $boost; padding: 0 1; }
+    .summary { height: auto; max-height: 5; padding: 0 1; }
+    .selected-evidence { height: auto; max-height: 5; background: $boost; padding: 0 1; }
     DataTable { height: 1fr; }
     .dialog-title { height: auto; max-height: 3; text-style: bold; }
     .hint { height: auto; max-height: 3; color: $text-muted; }
@@ -742,7 +836,8 @@ class FaultlensApp(App):
 
     def compose(self):
         yield Header(show_clock=False)
-        yield Static('Read-only diagnostics; no elevation. User preferences may be saved.',id='status-line',markup=False)
+        yield Static('Evidence: not collected',id='status-line',markup=False)
+        yield Static('',id='operation-notice',markup=False)
         with WorkspaceTabs(initial='page-0',id='sections'):
             for page,title in enumerate(TABS):
                 with TabPane(title,id='page-'+str(page)):
@@ -750,12 +845,13 @@ class FaultlensApp(App):
         yield Footer()
 
     def section_widgets(self,page):
-        yield Static('Opening a source section loads its data; r refreshes or retries.',id='summary-'+str(page),classes='summary'+(' current-summary' if page<3 or page in {4,5,6} else '')+(' incident-summary' if page in {5,6} else ''),markup=False)
+        yield Static('',id='summary-'+str(page),classes='summary',markup=False)
         yield DataTable(id='grid-'+str(page),cursor_type='row',zebra_stripes=True)
         if page in {3,4,5,6,7}: yield Static('',id='selected-evidence-'+str(page),classes='selected-evidence',markup=False)
 
     def on_mount(self):
         self.populate(self.page)
+        self.update_status()
         self.query_one('#grid-0',DataTable).focus()
         self.call_after_refresh(self.start_workspace)
 
@@ -840,34 +936,57 @@ class FaultlensApp(App):
                 summary.append('\nPreferences file: ').append(literal(str(self.settings_store.path)))
         elif page==3:
             from .investigation_flow import context
-            summary=literal('Signals reuse the selected inquiry: review observations and coverage gaps; no independent collection or attack verdict.')
+            summary=literal('Signals from the selected inquiry')
             if data:summary.append('\n').append(literal(context(data)))
         elif page==6 and self.evidence_selection:
             from .investigation_flow import selected_scope
             summary=literal('Pinned selection: '+self.evidence_selection.entry.cells[0]+' | '+selected_scope(self.evidence_selection))
-            summary.append('\nOther tab visits and refreshes do not replace this retained evidence. Use current inquiry explicitly to release it.')
         elif page<3 and data:
             from .current_views import build
             view=build(data,('status','health','network')[page])
-            summary=literal(view['summary']); summary.append('\nNext: ').append(literal(view['next_step']))
+            summary=Text('Assessment  ',style='bold').append(literal(view['summary']))
         elif page in {5,6} and data and data['command'] in {'diagnose','investigate'}:
             from .investigation import story
             view=story(data)
-            summary=literal(view['answer']); summary.append('\nScope: ').append(literal(view['scope'])); summary.append('\nNext: ').append(literal(view['next']))
+            summary=Text('Assessment  ',style='bold').append(literal(view.get('assessment',view['answer'])))
+            summary.append('\nScope  ',style='dim').append(literal(view['scope']))
         elif page==4 and data:
-            summary=literal('Retained report examples and optional boot sources. Open a report for its original message and receipt-time period; boot identity is not required for a period inquiry. Coverage remains bounded.')
+            summary=literal('Retained events by boot. Open an event to inspect its record and time window.')
         else:
             summary=literal(guide(data)['Summary'] if data else
                 'No retained snapshot. Opening this source section loads data; r refreshes or retries.')
         self.query_one('#summary-'+str(page),Static).update(summary)
 
     def update_status(self):
-        data=self.data(); state='No snapshot' if data is None else data.get('state','observations; no health verdict')
+        data=self.data()
         source_page=(self.evidence_selection.page if self.evidence_selection else self.last_source()) if self.page==6 else 5 if self.page==3 else self.page
         stale=(source_page in self.snapshot_options and self.snapshot_options[source_page]!=asdict(self.session.settings))
-        text=TABS[self.page]+' | '+(data['command']+' | ' if data else '')+state+(' | SETTINGS CHANGED: refresh explicitly' if stale else '')
-        if data: text+=' | '+str(data.get('collected_at',''))
-        self.query_one('#status-line',Static).update(literal(text+' | '+self.notice+(' | '+self.settings_status if self.settings_status else '')))
+        collection=self.collection_states.get(source_page)
+        if self.page==7:
+            coverage='Collection settings'
+        elif data is None:
+            coverage='Evidence  '+{'loading':'Collecting','failed':'Collection failed',
+                                   'cancelled':'Collection cancelled'}.get(collection,'Not collected')
+        else:
+            state=data.get('state')
+            label={'available':'Source data retained','partial':'Source gaps',
+                   'unavailable':'Source unavailable'}.get(state,'Snapshot retained')
+            if data.get('command')=='investigate':
+                queries=data['query_coverage'].values()
+                if any(query['record_limit_reached'] for query in queries):
+                    label+=' | Record cap reached'
+                elif state=='available' and not any(query['records_retained'] for query in queries):
+                    label='Journal queries returned no records'
+                elif any(value not in {'available','not_requested'} for value in data['optional_sources'].values()):
+                    label+=' | Optional source gaps'
+            coverage='Evidence  '+label
+        if stale: coverage+=' | SETTINGS CHANGED: refresh explicitly'
+        elif data and data.get('collected_at'): coverage+=' | Collected '+str(data['collected_at'])
+        self.query_one('#status-line',Static).update(literal(coverage))
+        notice=self.query_one('#operation-notice',Static)
+        message=self.notice or self.settings_status
+        notice.display=bool(message)
+        notice.update(literal(message))
 
     def select_page(self,page): self.query_one('#sections',TabbedContent).active='page-'+str(page)
     def action_previous_tab(self): self.select_page((self.page-1)%8)
@@ -915,7 +1034,7 @@ class FaultlensApp(App):
             self.snapshots[page]=value; self.snapshot_options[page]=asdict(options)
             self.table_models.clear()
             self.collection_states[page]='completed'
-            self.notice='Snapshot collected. Open a row for meaning and original evidence.'
+            self.notice=''
         except asyncio.CancelledError:
             self.collection_states[page]='cancelled'
             cancelled=True; self.notice='Collection cancelled. Press r to retry; no replacement snapshot retained.'
@@ -1095,7 +1214,7 @@ class FaultlensApp(App):
         elif entry.kind=='journal_record': self.push_screen(RecordsDialog(data,record=entry.original))
         elif entry.kind=='service': self.push_screen(ServiceDialog(entry,data))
         elif entry.kind=='raw': self.push_screen(RawDialog(entry.original))
-        elif entry.kind in {'port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','retained_report','service_messages','finding_group','sockets','atop','pstore','pstore_archive','ssh_analysis','firewall_analysis','event_search','analysis','timeline','observations','interfaces','failed_services','scope_details','login_sessions','processes','filesystems'}:
+        elif entry.kind in {'system_changes','root_cause_overview','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','retained_report','service_messages','finding_group','sockets','atop','pstore','pstore_archive','ssh_analysis','firewall_analysis','event_search','analysis','timeline','observations','interfaces','failed_services','scope_details','login_sessions','processes','filesystems'}:
             self.push_screen(SourceDialog(entry,data))
         else: self.push_screen(DetailDialog(entry,data))
 

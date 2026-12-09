@@ -1,7 +1,7 @@
 """Two fixed bounded candidate queries over one immutable accessible journal boot."""
 
 from .candidate_review import explain
-from .journal import BOOT_ID, MAX_RECORDS, SHUTDOWN_REQUEST, UNIT_START_FAILED, entries, evidence_record, validate_window
+from .journal import BOOT_ID, MANAGER_RELOAD_MESSAGES, MAX_RECORDS, SYSTEMD_EVENT_IDS, SHUTDOWN_REQUEST, UNIT_OOM_KILL, entries, evidence_record, validate_window
 from .reconstruction import timeline
 
 QUERIES = ('kernel_warnings', 'systemd_events')
@@ -31,7 +31,8 @@ def _valid_candidate(entry, query):
     if query == 'kernel_warnings':
         return entry.transport == 'kernel' and entry.priority in {'0', '1', '2', '3', '4'}
     return (entry.pid == '1' and entry.comm == 'systemd'
-            and entry.message_id in {UNIT_START_FAILED, SHUTDOWN_REQUEST})
+            and (entry.message_id in {*SYSTEMD_EVENT_IDS, SHUTDOWN_REQUEST, UNIT_OOM_KILL}
+                 or entry.uid == '0' and entry.message in MANAGER_RELOAD_MESSAGES))
 
 
 def search(runner, boot_id, *, system=False, show_evidence=False, since_us=None, until_us=None):

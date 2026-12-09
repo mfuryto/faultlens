@@ -33,6 +33,215 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         async def service_collector(unit):return service_report(unit)
         app=FaultlensApp(initial_collect=False,service_collector=service_collector); app.snapshots[0]=status_report(); return app
 
+    async def test_container_change_opens_runtime_and_service_records(self):
+        from faultlens.journal import UNIT_FAILURE_RESULT
+        from faultlens.textual_app import RecordsDialog
+        from tests.test_container_history import EngineRunner, assess, podman
+        from tests.test_service_recovery import FAILED, lifecycle
+
+        app=self.app()
+        app.snapshots[5]=assess(EngineRunner([lifecycle(UNIT_FAILURE_RESULT,20,invocation=FAILED)],
+                                           podman=[podman('stop',10)]))
+        async with app.run_test(size=(110,34)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot,lambda:app.page==5 and bool(app.entries.get(5)))
+            index=next(i for i,row in enumerate(app.entries[5]) if row.kind=='system_changes')
+            app.query_one('#grid-5',DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertIsInstance(app.screen,SourceDialog)
+            self.assertEqual('Container stopped',app.screen.entries[0].cells[1])
+            await pilot.press('enter')
+            self.assertEqual('Podman',app.screen.entry.detail['Runtime'])
+            await pilot.click('#references')
+            self.assertIsInstance(app.screen,RecordsDialog)
+            self.assertEqual(2,len(app.screen.records))
+
+    async def test_failed_reload_opens_attempt_and_result_in_investigate(self):
+        from faultlens.journal import UNIT_RELOADED, UNIT_RELOADING
+        from faultlens.textual_app import RecordsDialog
+        from tests.test_systemd_changes import assess, reload
+
+        app=self.app()
+        app.snapshots[5]=assess([reload(UNIT_RELOADING,10),reload(UNIT_RELOADED,15,job_result='failed')])
+        async with app.run_test(size=(110,34)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot,lambda:app.page==5 and bool(app.entries.get(5)))
+            index=next(i for i,row in enumerate(app.entries[5]) if row.kind=='system_changes')
+            app.query_one('#grid-5',DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertIsInstance(app.screen,SourceDialog)
+            self.assertIn('failed',app.screen.entries[0].cells[2])
+            await pilot.press('enter')
+            await pilot.click('#references')
+            self.assertIsInstance(app.screen,RecordsDialog)
+            self.assertEqual(2,len(app.screen.records))
+
+    async def test_system_changes_opens_supported_sequence_and_both_originals(self):
+        from faultlens.textual_app import RecordsDialog
+        from tests.test_system_changes import assess, sequence
+
+        app=self.app()
+        app.snapshots[5]=assess(sequence())
+        async with app.run_test(size=(110,34)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot,lambda:app.page==5 and bool(app.entries.get(5)))
+            index=next(i for i,row in enumerate(app.entries[5]) if row.kind=='system_changes')
+            app.query_one('#grid-5',DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertIsInstance(app.screen,SourceDialog)
+            self.assertEqual('Supported sequence',app.screen.entries[0].cells[-1])
+            await pilot.press('enter')
+            self.assertIn('same boot, unit and invocation',app.screen.entry.detail['Assessment'])
+            await pilot.click('#references')
+            self.assertIsInstance(app.screen,RecordsDialog)
+            self.assertEqual(2,len(app.screen.records))
+
+    async def test_root_cause_overview_opens_explanations_and_original_records(self):
+        from faultlens.textual_app import RecordsDialog
+        from tests.test_root_cause import assess,case_rows
+
+        app=self.app()
+        app.snapshots[5]=assess(case_rows(network_invocation='b'*32))
+        async with app.run_test(size=(110,34)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot,lambda:app.page==5 and bool(app.entries.get(5)))
+            index=next(i for i,row in enumerate(app.entries[5]) if row.kind=='root_cause_overview')
+            app.query_one('#grid-5',DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertIsInstance(app.screen,SourceDialog)
+            network=next(i for i,entry in enumerate(app.screen.entries)
+                         if entry.cells[1].startswith('Socket buffer pressure'))
+            app.screen.query_one('#source-table',DataTable).move_cursor(row=network)
+            await pilot.press('enter')
+            self.assertIn('different invocation',app.screen.entry.detail['Weakening evidence'][0])
+            self.assertTrue(app.screen.entry.detail['Missing evidence'])
+            await pilot.click('#references')
+            self.assertIsInstance(app.screen,RecordsDialog)
+            self.assertTrue(any('No buffer space' in row['message'] for row in app.screen.records))
+
+    async def test_service_failure_opens_its_network_pressure_evidence(self):
+        from faultlens.textual_app import RecordsDialog
+        from tests.test_network_service_association import assess,pressure
+
+        app=self.app()
+        app.snapshots[5]=assess([pressure()])[0]
+        async with app.run_test(size=(110,34)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot,lambda:app.page==5 and bool(app.entries.get(5)))
+            index=next(i for i,row in enumerate(app.entries[5])
+                       if row.kind=='finding' and row.original['rule_id']=='systemd.service_failed')
+            app.query_one('#grid-5',DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertIn('Network pressure association: supported',app.screen.entry.detail['What it means'])
+            await pilot.click('#references')
+            self.assertIsInstance(app.screen,RecordsDialog)
+            self.assertTrue(any('No buffer space available' in row['message'] for row in app.screen.records))
+
+    async def test_recovery_detail_shows_later_start_and_original_journal_records(self):
+        from faultlens.textual_app import RecordsDialog
+        from faultlens.workflows import collect
+        from tests.test_problem_workflows import START, END
+        from tests.test_service_recovery import LifecycleRunner, full_sequence
+
+        app=self.app()
+        app.snapshots[5]=collect(LifecycleRunner(full_sequence()),mode='period',since_us=START,until_us=END)
+        async with app.run_test(size=(110,34)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot,lambda:app.page==5 and bool(app.entries.get(5)))
+            index=next(i for i,row in enumerate(app.entries[5])
+                       if row.kind=='finding' and row.original['rule_id']=='systemd.service_failed')
+            entry=app.entries[5][index]
+            self.assertIn('worker.service',entry.cells[0])
+            self.assertIn('Recovery unverified',entry.cells[3])
+            app.query_one('#grid-5',DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertIn('Sustained recovery',app.screen.entry.detail['What it means'])
+            await pilot.click('#references')
+            self.assertIsInstance(app.screen,RecordsDialog)
+            self.assertEqual(4,len(app.screen.records))
+
+    async def test_storage_detail_opens_the_matching_error_record(self):
+        from faultlens.textual_app import RecordsDialog
+        from tests.test_storage_association import assess,error,task
+
+        app=self.app()
+        app.snapshots[5]=assess([error(),task()])[0]
+        async with app.run_test(size=(110,34)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot,lambda:app.page==5 and bool(app.entries.get(5)))
+            index=next(i for i,row in enumerate(app.entries[5])
+                       if row.kind=='finding' and row.original['rule_id']=='kernel.hung_task')
+            app.query_one('#grid-5',DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertIn('Storage association: supported',app.screen.entry.detail['What it means'])
+            await pilot.click('#references')
+            self.assertIsInstance(app.screen,RecordsDialog)
+            self.assertEqual(2,len(app.screen.records))
+            self.assertIn('Buffer I/O error',app.screen.records[-1]['message'])
+
+    async def test_oom_detail_opens_the_association_records(self):
+        from faultlens.textual_app import RecordsDialog
+        from faultlens.workflows import collect
+        from tests.test_oom_association import OomRunner, records
+        from tests.test_problem_workflows import END, START
+
+        app=self.app()
+        report=collect(OomRunner(records()),mode='period',since_us=START,until_us=END)
+        app.snapshots[5]=report
+        async with app.run_test(size=(110,34)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot,lambda:app.page==5 and bool(app.entries.get(5)))
+            index=next(i for i,row in enumerate(app.entries[5])
+                       if row.kind=='finding' and row.original['rule_id']=='kernel.oom')
+            app.query_one('#grid-5',DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertIn('Invocation supported',app.screen.entry.detail['What it means'])
+            await pilot.click('#references')
+            self.assertIsInstance(app.screen,RecordsDialog)
+            self.assertEqual(4,len(app.screen.records))
+
+    async def test_recorded_evidence_shows_validated_systemd_fields(self):
+        from faultlens.journal import entries,evidence_record
+        from faultlens.textual_app import RecordsDialog
+        from tests.test_problem_workflows import A,event
+
+        row=event()
+        row.update(_SYSTEMD_UNIT='worker@queue.service',_SYSTEMD_INVOCATION_ID='c'*32,JOB_RESULT=['invalid'])
+        entry,=entries(json.dumps(row),A)[0]
+        app=self.app()
+        async with app.run_test(size=(110,34)) as pilot:
+            screen=RecordsDialog({},records=[evidence_record(entry)])
+            await app.push_screen(screen)
+            self.assertTrue(any('worker@queue.service' in str(widget.render())
+                                for widget in screen.query('#readable-records Static')))
+            self.assertTrue(any('Invalid systemd fields omitted | JOB_RESULT' in str(widget.render())
+                                for widget in screen.query('#readable-records Static')))
+            await pilot.press('e')
+            self.assertIsInstance(app.screen,RawDialog)
+            self.assertEqual('c'*32,app.screen.value[0]['unit_metadata']['_SYSTEMD_INVOCATION_ID'])
+
+    async def test_investigation_opens_a_retained_atop_sample(self):
+        from dataclasses import replace
+        from faultlens.commands import Result
+        from faultlens.workflows import collect
+        from tests.test_atop import sample
+        from tests.test_problem_workflows import END, START, Runner, event
+
+        runner=Runner([event()])
+        runner.read_atop=lambda *args:Result('completed',sample(START//1000000+60),0)
+        app=self.app()
+        app.session.settings=replace(app.session.settings,investigation_mode='period')
+        app.snapshots[5]=collect(runner,mode='period',since_us=START,until_us=END,atop_date='20260101')
+        async with app.run_test(size=(110,34)) as pilot:
+            app.select_page(5)
+            await self.wait_until(pilot,lambda:app.page==5 and bool(app.entries.get(5)))
+            row=next(i for i,entry in enumerate(app.entries[5]) if entry.kind=='atop')
+            app.query_one('#grid-5',DataTable).move_cursor(row=row)
+            await pilot.press('enter')
+            self.assertIsInstance(app.screen,SourceDialog)
+            self.assertEqual('Recorded resource samples',app.screen.heading)
+            self.assertEqual(1,len(app.screen.entries))
+
     async def test_copy_raw_evidence_and_table_row(self):
         app=self.app()
         async with app.run_test(size=(100,30)) as pilot:

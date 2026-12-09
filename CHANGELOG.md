@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.3.0
+
+- Bring supported package, configuration and firewall changes into the
+  incident explanation. Prioritize retained boot evidence and expose the
+  first check with its original records.
+- Add a read-only later-period service check that preserves the original
+  incident and distinguishes manager events from functional verification.
+
+- Align Investigate and unit-log time and boot scope, deduplicate journal evidence,
+  and replay Atop in the incident window, including across midnight.
+- Compare root-cause hypotheses using linked OOM, storage, service and network
+  evidence. Show observed system changes and runtime events with original references.
+- Add read-only firewall what-if analysis for NAT, forwarding, policy routing,
+  packet marks and hairpin replies, including VLAN and bridge evidence.
+- Compare captured IPv4 and IPv6 INPUT decisions and identify supported shadowed
+  nftables rules. Show Firewalld runtime zones, policies, rich rules and named
+  service definitions with explicit uncertainty.
+
 ## 1.2.2 — 2026-12-08
 
 - Copy selected text with Ctrl+C and highlighted table rows with F6.

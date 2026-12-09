@@ -144,3 +144,224 @@ class FirewallStateTests(unittest.TestCase):
             out=io.StringIO();main(['firewall','--since-us',str(START),'--until-us',str(START+86400000000),*flags],runner=Runner(),stdout=out)
             if flags==['--json']:self.assertEqual('firewall',json.loads(out.getvalue())['command'])
             else:self.assertIn('192.0.2.7',out.getvalue());self.assertIn('Unknown',out.getvalue())
+
+
+class FirewalldContextTests(unittest.TestCase):
+    def test_zone_bindings_default_and_raw_evidence_are_visible(self):
+        runner = Runner()
+        active = ('a{sa{sas}} 2 "public" 1 "interfaces" 2 "eth0" "br0.10" '
+                  '"trusted" 1 "sources" 4 "192.0.2.0/24" "2001:db8::/64" '
+                  '"02:00:00:00:00:01" "ipset:allowlist"\n')
+        runner.results[Command.FIREWALLD_ACTIVE_ZONES] = Result('completed', active, 0)
+        runner.results[Command.FIREWALLD_DEFAULT_ZONE] = Result('completed', 's "public"\n', 0)
+        data = report(runner)
+        snapshot = data['sources']['firewalld_active_zones']['data']
+        self.assertEqual(active, snapshot['original'])
+        self.assertEqual(['IPv4', 'IPv6', 'MAC', 'ipset'], [item['kind'] for item in snapshot['zones'][1]['sources']])
+        self.assertEqual('Unknown', data['packet_verdict'])
+        title, _, entries = table('firewall_firewalld', data)
+        self.assertEqual('Firewalld runtime zones', title)
+        self.assertEqual(('public', 'eth0, br0.10', 'None reported'), entries[0].cells)
+        self.assertEqual('public', entries[-1].detail['Default zone'])
+        self.assertIn('kernel rule', entries[-1].detail['Scope'])
+        output = io.StringIO()
+        render(data, output)
+        self.assertIn('trusted | interfaces none reported | sources 192.0.2.0/24', output.getvalue())
+
+    def test_empty_advertised_bindings_and_inaccessible_daemon_remain_distinct(self):
+        runner = Runner()
+        runner.results[Command.FIREWALLD_ACTIVE_ZONES] = Result('completed', 'a{sa{sas}} 0', 0)
+        runner.results[Command.FIREWALLD_DEFAULT_ZONE] = Result('completed', '', 1, 'Access denied')
+        data = report(runner)
+        coverage = table('firewall_firewalld', data)[2][-1].detail
+        self.assertIn('0 reported', coverage['Active zone status'])
+        self.assertEqual('Unavailable', coverage['Default zone'])
+        runner.results[Command.FIREWALLD_ACTIVE_ZONES] = Result('missing')
+        data = report(runner)
+        self.assertEqual('available', data['state'])
+        self.assertIn('unavailable', table('firewall_firewalld', data)[2][-1].detail['Active zone status'])
+
+    def test_invalid_or_over_limit_dbus_data_cannot_produce_a_partial_zone_snapshot(self):
+        runner = Runner()
+        for raw in (
+            's "public"', 'a{sa{sas}} 65', 'a{sa{sas}} 1 public 1 interfaces 129',
+            'a{sa{sas}} 1 public 1 interfaces 1', 'a{sa{sas}} 1 public 1 sources 1 invalid',
+            'a{sa{sas}} 1 public 2 interfaces 1 eth0 interfaces 1 eth1',
+            'a{sa{sas}} 1 public 1 interfaces 1 eth0 trailing',
+        ):
+            with self.subTest(raw=raw):
+                runner.results[Command.FIREWALLD_ACTIVE_ZONES] = Result('completed', raw, 0)
+                source = report(runner)['sources']['firewalld_active_zones']
+                self.assertEqual('unsupported_or_over_limit_output', source['reason'])
+                self.assertIsNone(source['data'])
+
+    def test_commands_use_only_fixed_getters_without_activation_or_interactive_authorization(self):
+        common = ('--system', '--auto-start=no', '--allow-interactive-authorization=no', 'call',
+                  'org.fedoraproject.FirewallD1', '/org/fedoraproject/FirewallD1')
+        for command, interface, method in (
+            (Command.FIREWALLD_ACTIVE_ZONES, 'org.fedoraproject.FirewallD1.zone', 'getActiveZones'),
+            (Command.FIREWALLD_DEFAULT_ZONE, 'org.fedoraproject.FirewallD1', 'getDefaultZone'),
+        ):
+            self.assertEqual(('busctl', (*common, interface, method)), CATALOG[command])
+
+
+class FirewalldRuleTests(unittest.TestCase):
+    def runner(self):
+        runner = Runner()
+        runner.results[Command.FIREWALLD_ACTIVE_ZONES] = Result('completed',
+            'a{sa{sas}} 1 public 1 interfaces 1 eth0', 0)
+        runner.results[Command.FIREWALLD_DEFAULT_ZONE] = Result('completed', 's public', 0)
+        runner.results[Command.FIREWALLD_POLICIES] = Result('completed', 'as 2 fromLan dormant', 0)
+        runner.results[Command.FIREWALLD_ACTIVE_POLICIES] = Result('completed',
+            'a{sa{sas}} 1 fromLan 2 ingress_zones 1 internal egress_zones 1 HOST', 0)
+        return runner
+
+    def test_runtime_policy_and_rich_rules_show_direction_match_and_unresolved_effect(self):
+        runner = self.runner()
+        supported = 'rule family="ipv4" priority="-10" source address="192.0.2.0/24" port port="22" protocol="tcp" accept'
+        unsupported = 'rule service name="ssh" log limit value="3/m" drop'
+        zone_rule = 'rule family="ipv6" source NOT address="2001:db8::/64" reject type="icmp6-adm-prohibited"'
+        settings = ('a{sv} 6 ingress_zones as 1 internal egress_zones as 1 HOST '
+                    'priority i -5 target s DROP ports a(ss) 1 8443 tcp '
+                    'rich_rules as 2 ' + ' '.join(json.dumps(value) for value in (supported, unsupported)))
+        runner.read_firewalld_settings = lambda kind, name: (
+            Result('completed', settings, 0) if (kind, name) == ('policy', 'fromLan') else
+            Result('completed', 'as 1 ' + json.dumps(zone_rule), 0) if kind == 'zone' else Result('timeout'))
+        data = report(runner)
+        policies = table('firewall_firewalld_policies', data)[2]
+        self.assertEqual(('fromLan', 'internal', 'HOST', 'DROP'), policies[1].cells)
+        self.assertEqual(-5, policies[1].detail['Priority'])
+        self.assertIn('destination port 8443', policies[1].detail['Reported rules'][0])
+        self.assertEqual('Not in active snapshot', policies[0].detail['Activity'])
+        rule_entries = table('firewall_firewalld_rich', data)[2]
+        rich = {row.detail.get('Original rule'): row for row in rule_entries}
+        self.assertIn('TCP destination port 22', rich[supported].detail['Assessment'])
+        self.assertIn('outside 2001:db8::/64', rich[zone_rule].detail['Assessment'])
+        self.assertIn('Unresolved', rich[unsupported].cells)
+        output = io.StringIO()
+        render(data, output)
+        self.assertIn('internal -> HOST', output.getvalue())
+        self.assertIn('Unresolved', output.getvalue())
+        self.assertEqual('Unknown', data['packet_verdict'])
+
+    def test_partial_policy_coverage_and_invalid_dbus_property_types(self):
+        runner = self.runner()
+        runner.results[Command.FIREWALLD_ACTIVE_POLICIES] = Result('timeout')
+        runner.read_firewalld_settings = lambda *_: Result('completed', 'a{sv} 1 ports s wrong', 0)
+        data = report(runner)
+        self.assertEqual('available', data['state'])
+        self.assertEqual('unsupported_or_over_limit_output', data['sources']['firewalld_policy:fromLan']['reason'])
+        policy = table('firewall_firewalld_policies', data)[2][1]
+        self.assertEqual('Activity unverified', policy.detail['Activity'])
+        self.assertEqual('Unavailable', policy.detail['Target'])
+
+    def test_detail_getters_are_bounded_to_validated_names_and_fixed_methods(self):
+        with patch('faultlens.commands.trusted_tool', return_value='/usr/bin/busctl'), patch(
+            'faultlens.commands._capture', return_value=Result('completed')
+        ) as capture:
+            runner = CommandRunner()
+            runner.read_firewalld_settings('policy', 'fromLan')
+            runner.read_firewalld_settings('zone', 'public')
+            with self.assertRaises(ValueError):
+                runner.read_firewalld_settings('zone', '--reload')
+        argv = [call.args[0] for call in capture.call_args_list]
+        self.assertEqual([['getPolicySettings', 's', 'fromLan'], ['getRichRules', 's', 'public']],
+                         [args[-3:] for args in argv])
+        self.assertTrue(all('--auto-start=no' in args and '--allow-interactive-authorization=no' in args for args in argv))
+
+    def test_policy_limit_prioritizes_active_items(self):
+        runner = self.runner()
+        runner.results[Command.FIREWALLD_POLICIES] = Result('completed',
+            'as 11 ' + ' '.join([f'a{i}' for i in range(10)] + ['fromLan']), 0)
+        calls = []
+        def read(kind, name):
+            calls.append((kind, name))
+            return Result('timeout')
+        runner.read_firewalld_settings = read
+        data = report(runner)
+        self.assertTrue(data['firewalld_details_capped'])
+        self.assertEqual(('policy', 'fromLan'), calls[0])
+        self.assertEqual(8, sum(kind == 'policy' for kind, _ in calls))
+
+
+class FirewalldServiceDefinitionTests(unittest.TestCase):
+    def collect_with_definitions(self, definitions, *, rich=(), policy_services=('ssh',)):
+        runner = FirewalldRuleTests().runner()
+        reads = []
+        def read(kind, name):
+            reads.append((kind, name))
+            if kind == 'policy' and name == 'fromLan':
+                return Result('completed', f'a{{sv}} 1 services as {len(policy_services)} ' +
+                              ' '.join(policy_services), 0)
+            if kind == 'zone':
+                return Result('completed', f'as {len(rich)} ' + ' '.join(json.dumps(value) for value in rich), 0)
+            if kind == 'service' and name in definitions:
+                return Result('completed', definitions[name], 0)
+            return Result('timeout')
+        runner.read_firewalld_settings = read
+        return report(runner), reads
+
+    def test_service_resolution_reuses_definition_across_policy_and_rich_rule(self):
+        rule = 'rule family="ipv4" service name="ssh" accept'
+        data, reads = self.collect_with_definitions({
+            'ssh': ('a{sv} 4 ports a(ss) 1 22 tcp includes as 1 extra '
+                    'destination a{ss} 1 ipv4 192.0.2.0/24 protocols as 1 esp'),
+            'extra': 'a{sv} 1 source_ports a(ss) 1 1000-1002 udp',
+        }, rich=(rule,))
+        self.assertEqual([('service', 'ssh'), ('service', 'extra')], [item for item in reads if item[0] == 'service'])
+        policy = table('firewall_firewalld_policies', data)[2][1]
+        service_details = ' '.join(policy.detail['Service definitions'])
+        self.assertIn('TCP destination port 22', service_details)
+        self.assertIn('UDP source port 1000-1002', service_details)
+        self.assertIn('IP protocol esp', service_details)
+        self.assertIn('ipv4 192.0.2.0/24', service_details)
+        rich = next(entry for entry in table('firewall_firewalld_rich', data)[2]
+                    if entry.detail.get('Original rule') == rule)
+        self.assertEqual('Conditional action', rich.cells[1])
+        self.assertEqual(policy.detail['Service definitions'], rich.detail['Service definitions'])
+        output = io.StringIO()
+        render(data, output)
+        self.assertIn('TCP destination port 22', output.getvalue())
+        self.assertEqual('Unknown', data['packet_verdict'])
+
+    def test_missing_includes_cycles_and_helpers_leave_rule_scope_unresolved(self):
+        rule = 'rule service name="ssh" accept'
+        data, reads = self.collect_with_definitions({
+            'ssh': 'a{sv} 2 includes as 2 extra missing helpers as 1 ftp',
+            'extra': 'a{sv} 1 includes as 1 ssh',
+        }, rich=(rule,))
+        self.assertEqual([('service', 'ssh'), ('service', 'extra'), ('service', 'missing')],
+                         [item for item in reads if item[0] == 'service'])
+        rich = next(entry for entry in table('firewall_firewalld_rich', data)[2]
+                    if entry.detail.get('Original rule') == rule)
+        self.assertEqual('Service scope unresolved', rich.cells[1])
+        details = ' '.join(rich.detail['Service definitions'])
+        self.assertIn('cyclic service include', details)
+        self.assertIn('helpers are configured', details)
+        self.assertIn('missing: runtime service definition unavailable', details)
+
+    def test_conflicting_service_destination_and_rich_rule_are_uncertain(self):
+        rule = 'rule family="ipv4" destination address="192.0.2.5" service name="ssh" accept'
+        data, _ = self.collect_with_definitions({
+            'ssh': 'a{sv} 1 destination a{ss} 1 ipv4 192.0.2.0/24',
+        }, rich=(rule,))
+        entry = next(entry for entry in table('firewall_firewalld_rich', data)[2]
+                     if entry.detail.get('Original rule') == rule)
+        self.assertEqual('Service scope unresolved', entry.cells[1])
+        self.assertIn('both the rich rule and service define a destination', str(entry.detail))
+
+    def test_service_reads_use_fixed_getter_and_global_cap(self):
+        names = tuple(f'svc{i}' for i in range(20))
+        data, reads = self.collect_with_definitions({}, policy_services=names)
+        self.assertEqual(16, sum(kind == 'service' for kind, _ in reads))
+        self.assertTrue(data['firewalld_services_capped'])
+        with patch('faultlens.commands.trusted_tool', return_value='/usr/bin/busctl'), patch(
+            'faultlens.commands._capture', return_value=Result('completed')
+        ) as capture:
+            runner = CommandRunner()
+            runner.read_firewalld_settings('service', 'ssh')
+            with self.assertRaises(ValueError):
+                runner.read_firewalld_settings('service', '--reload')
+        argv = capture.call_args.args[0]
+        self.assertEqual(['org.fedoraproject.FirewallD1', 'getServiceSettings2', 's', 'ssh'], argv[-4:])
+        self.assertIn('--auto-start=no', argv)

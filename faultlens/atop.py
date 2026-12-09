@@ -4,13 +4,14 @@ import hashlib
 import re
 
 from .coverage import sample_coverage
-from .journal import CLOCK_MAPPING_TOLERANCE_US
+from .journal import CLOCK_MAPPING_TOLERANCE_US, MAX_REALTIME_US
 from .parsers import counters
 from .recordings import recording_date
 
 MAX_SAMPLES = 256
 MAX_CORRELATIONS = 500
 WINDOW_SECONDS = 7200
+MAX_OUTPUT_BYTES = 262144
 
 
 def _sample(rows, reset):
@@ -44,7 +45,7 @@ def samples(text: str, *, extended=False) -> list[dict]:
     from .resource_history import LABELS, MAX_ROWS, normalize, validate_row
     if type(extended) is not bool:
         raise ValueError('Invalid resource profile')
-    if len(text.encode('utf-8')) > 262144:
+    if len(text.encode('utf-8')) > MAX_OUTPUT_BYTES:
         raise ValueError('Atop output exceeds limit')
     result, rows, reset, header, host, extra = [], {}, False, None, None, []
     native_records = []
@@ -115,14 +116,32 @@ def window_boundary(output: bytearray, end: int, *, extended=False):
     return boundary if values and values[-1]['timestamp_s'] >= end else None
 
 
-def attach(data: dict, records, runner, date: str, *, extended=False):
+def replay_window(data, records, inquiry_window):
+    if inquiry_window is None:
+        end=records[-1].realtime_us//1000000+WINDOW_SECONDS//2
+        return max(0,end-WINDOW_SECONDS),end,False
+
+    timestamps=[finding['evidence'][0]['realtime_us'] for finding in data['findings']
+                if finding['severity'] in {'warning','critical'}]
+    anchor=(max(timestamps) if timestamps else records[-1].realtime_us)//1000000
+    since,until=inquiry_window
+    if since is None or until is None:
+        end=min(anchor+WINDOW_SECONDS//2,MAX_REALTIME_US//1000000)
+        return max(0,end-WINDOW_SECONDS),end,False
+    start,end=since//1000000,until//1000000
+    if end-start<=WINDOW_SECONDS:
+        return start,end,False
+    start=max(start,min(anchor-WINDOW_SECONDS//2,end-WINDOW_SECONDS))
+    return start,start+WINDOW_SECONDS,True
+
+
+def attach(data: dict, records, runner, date: str, *, extended=False, inquiry_window=None):
     recording_date(date)
     output = {'state': 'unavailable', 'recording_date': date, 'samples': [], 'correlations': [],
               'host_identity': 'unverified', 'boot_identity': 'unverified',
               'correlation_limit_reached': False, 'coverage': None,
               'limitations': ['Wall-clock overlap is Possible only; it does not verify host/boot identity or a cause.',
                               'Memory free/cache are snapshots, not MemAvailable or evidence of memory pressure.',
-                              'One recording and a two-hour window centered on the last journal record are examined.',
                               'RESET CPU aggregates are excluded; input authenticity and complete coverage are not established.']}
     output['limitations'].extend([
         'CPU percentages are aggregate tick shares over each recorded interval, not instantaneous peaks or per-CPU measurements.',
@@ -139,6 +158,7 @@ def attach(data: dict, records, runner, date: str, *, extended=False):
             'Process sums exclude thread and exited-process resources; exited rows remain counted separately. Resident memory can count shared pages repeatedly.',
             'Process coverage depends on the recording and accounting support; no rows or zero values do not prove no activity.',
             'Extended layout compatibility is deliberately narrow. Larger process sets can exceed limits; no automatic broader retry is attempted.'])
+    if inquiry_window is not None: output['recordings']=[]
     data['atop'] = output
     if not records:
         output['reason'] = 'journal_scope_unavailable'
@@ -147,25 +167,93 @@ def attach(data: dict, records, runner, date: str, *, extended=False):
     if max(offsets) - min(offsets) > CLOCK_MAPPING_TOLERANCE_US:
         output['reason'] = 'ambiguous_journal_clock_mapping'
         return
-    end = records[-1].realtime_us // 1000000 + WINDOW_SECONDS // 2
-    start = max(0, end - WINDOW_SECONDS)
-    output.update(window_start_s=start, window_end_s=end)
-    output['limitations'].append('One date-named recording only; midnight or missing adjacent recordings can truncate coverage. No automatic cross-file replay occurs.')
-    result = runner.read_atop_extended(date, start, end) if extended else runner.read_atop(date, start, end)
-    if result.state not in {'completed', 'window_complete'} or (result.state == 'completed' and result.returncode != 0):
-        output['reason'] = 'recording_collection_unavailable'
+    start,end,clipped=replay_window(data,records,inquiry_window)
+    output.update(window_start_s=start,window_end_s=end)
+    dates=[date]
+    if inquiry_window is None:
+        output['limitations'].append('One explicit recording is examined around the last journal record. Coverage can stop at midnight or at a missing adjacent recording.')
+    else:
+        # Daily recording filenames follow the host calendar. The native replay
+        # and normalized sample timestamps use UTC.
+        try:
+            dates=list(dict.fromkeys(recording_date(datetime.fromtimestamp(value).strftime('%Y%m%d'))
+                                     for value in (start,end)))
+        except (ValueError,OverflowError,OSError):
+            output['reason']='unsupported_recording_calendar'
+            return
+        output['window_clipped']=clipped
+        output['limitations'].append('Search at most two local calendar dates within one two-hour replay window. Custom rotation and recorder time zones may differ.')
+        if clipped:
+            output['limitations'].append('The requested inquiry exceeded two hours. Replay covers a bounded window around the latest retained warning or critical finding, or the last retained record.')
+    start_us,end_us=start*1000000,end*1000000
+    if inquiry_window is not None:
+        since,until=inquiry_window
+        if since is not None: start_us=max(start_us,since)
+        if until is not None and not clipped: end_us=until
+        output['limitations'].append('A recorded interval can overlap the replay window while its sample ends later. Sample measurements describe the original interval or sample end.')
+    read=runner.read_atop_extended if extended else runner.read_atop
+    retained={}
+    captured_bytes=0
+    digest=hashlib.sha256()
+    for filename in dates:
+        result=read(filename,start,end)
+        source={'date':filename,'state':'unavailable','command_state':result.state,'reason':None,'samples_retained':0}
+        if inquiry_window is not None: output['recordings'].append(source)
+        if result.state not in {'completed','window_complete'} or (result.state=='completed' and result.returncode!=0):
+            source['reason']={'recording_missing':'recording_missing','missing':'atop_tool_missing',
+                              'permission_denied':'recording_permission_denied'}.get(result.state,'recording_collection_unavailable')
+            continue
+        try:
+            payload=result.stdout.encode()
+            captured_bytes+=len(payload)
+            if captured_bytes>MAX_OUTPUT_BYTES:
+                source['reason']='combined_replay_limit'
+                continue
+            parsed=samples(result.stdout,extended=extended)
+            if inquiry_window is None:
+                values=[sample for sample in parsed if start<=sample['timestamp_s']<=end]
+            else:
+                values=[sample for sample in parsed if sample['timestamp_s']*1000000>=start_us
+                        and (sample['timestamp_s']-(0 if sample['since_boot'] else sample['interval_s']))*1000000<=end_us]
+            if not values:
+                source['reason']='no_samples_in_window'
+                continue
+            if retained and values[0]['recorded_hostname']!=next(iter(retained.values()))['recorded_hostname']:
+                raise ValueError('Recordings report different hosts')
+            additions={}
+            for value in values:
+                timestamp=value['timestamp_s']
+                if timestamp in retained:
+                    if value['source_records']!=retained[timestamp]['source_records']:
+                        raise ValueError('Conflicting samples at the same timestamp')
+                else:
+                    if inquiry_window is not None: value['recording_date']=filename
+                    additions[timestamp]=value
+            if len(retained)+len(additions)>MAX_SAMPLES:
+                source['reason']='combined_replay_limit'
+                continue
+        except (ValueError,OverflowError,OSError):
+            source['reason']='unsupported_or_ambiguous_samples'
+            continue
+        retained.update(additions)
+        if inquiry_window is not None:
+            digest.update(len(payload).to_bytes(8,'big'))
+        digest.update(payload)
+        source.update(state='available',samples_retained=len(additions))
+        output['collection_state']=result.state
+    if not retained:
+        output['reason']=source['reason'] if len(dates)==1 else 'no_usable_recording_dates'
         return
-    try:
-        values = [value for value in samples(result.stdout, extended=extended) if start <= value['timestamp_s'] <= end]
-    except (ValueError, OverflowError, OSError):
-        output['reason'] = 'unsupported_or_ambiguous_samples'
-        return
-    if not values:
-        output['reason'] = 'no_samples_in_window'
-        return
-    output.update(state='available', collection_state=result.state, samples=values, coverage=sample_coverage(values), output_sha256=hashlib.sha256(result.stdout.encode()).hexdigest())
+    values=[retained[timestamp] for timestamp in sorted(retained)]
+    for index,value in enumerate(values):
+        value['sample_index']=index
+    partial=any(item['state']!='available' for item in output.get('recordings',[]))
+    output.update(state='partial' if partial else 'available',samples=values,
+                  coverage=sample_coverage(values),output_sha256=digest.hexdigest())
     for index, finding in enumerate(data['findings']):
         event = finding['evidence'][0]['realtime_us']
+        if inquiry_window is not None and not start_us<=event<=end_us:
+            continue
         for value in values:
             if (not value['since_boot'] and (value['timestamp_s'] - value['interval_s']) * 1000000
                     < event <= value['timestamp_s'] * 1000000):

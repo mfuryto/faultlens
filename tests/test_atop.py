@@ -202,6 +202,13 @@ class RecordingBoundaryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 CommandRunner().read_atop('20260101', start, end)
 
+    def test_native_reader_distinguishes_missing_recording_from_denied_access(self):
+        with patch('faultlens.commands.trusted_tool',return_value='/usr/bin/atop'),patch('faultlens.commands._capture') as capture:
+            for error,state in ((FileNotFoundError,'recording_missing'),(PermissionError,'permission_denied')):
+                with self.subTest(state=state),patch('faultlens.recordings.open_recording',side_effect=error):
+                    self.assertEqual(state,CommandRunner().read_atop('20260101',EPOCH,EPOCH+60).state)
+            capture.assert_not_called()
+
     def test_capture_closes_pipes_even_if_cleanup_fails(self):
         for failure in ('signal', 'reap'):
             child = subprocess.Popen([sys.executable, '-c', 'print("synthetic")'],

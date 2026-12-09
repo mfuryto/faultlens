@@ -142,12 +142,15 @@ def _series(sample):
 def traffic_indicators(atop, progress):
     history = {}
     previous = None
+    previous_recording = None
     for sample in atop.get('samples', []):
         interval, timestamp = sample['interval_s'], sample['timestamp_s']
         current = _series(sample)
-        if previous is None or timestamp - previous != interval or not current or interval <= 0:
+        recording = sample.get('recording_date')
+        if previous is None or timestamp - previous != interval or not current or interval <= 0 or recording != previous_recording:
             history = {}
         previous = timestamp
+        previous_recording = recording
         history = {key: values for key, values in history.items() if key in current}
         if interval <= 0:
             continue

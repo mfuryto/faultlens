@@ -1,4 +1,5 @@
 """Resolve normalized finding references within one retained report, without collection."""
+from dataclasses import dataclass
 import re
 
 JOURNAL_FIELDS=('source','boot_id','realtime_us','monotonic_us','cursor_sha256')
@@ -7,6 +8,31 @@ LIMITS=[
     'Missing or ambiguous references are not guessed. Unopened sources are not collected.',
     'Journal receipt time is not necessarily event time. Atop host/boot identity remains unverified.',
 ]
+
+
+@dataclass(frozen=True)
+class Evidence:
+    source: str
+    index: int
+    record: dict
+
+    @property
+    def reference(self):
+        return self.record['reference']
+
+    @property
+    def scope(self):
+        return self.reference['boot_id'], self.reference['monotonic_us']
+
+    def link(self):
+        return {'query':self.source,'index':self.index,
+                'reference':{key:value for key,value in self.reference.items() if key!='cursor'}}
+
+
+def journal_rows(data, main):
+    yield 'main',main,data.get('findings',[])
+    for query in data.get('event_search',{}).get('queries',[]):
+        yield query['query'],query.get('records',[]),query['findings']
 
 
 def _owner(data,finding):
@@ -104,7 +130,7 @@ def _atop(data,reference):
                     'The first requested sample is the observation; remaining samples form its baseline. Host/boot identity is unverified.')
 
 
-def resolve(data,finding):
+def resolve(data,finding,*,association_keys=None):
     """Return small navigation wrappers that reference, rather than copy, source evidence."""
     owner=_owner(data,finding)
     if owner is None:
@@ -125,4 +151,32 @@ def resolve(data,finding):
         values.append({'Source reference':reference,'Resolution':explanation,
                        'Retained source evidence':[{'Location':location,'Original evidence':value}
                                                    for location,value in matches]})
+    keys=('oom_association','storage_association','service_recovery','network_service_association')
+    if association_keys is not None:
+        keys=tuple(key for key in keys if key in association_keys)
+    associations=(finding.get(key,{}) for key in keys)
+    for link in (link for association in associations for link in association.get('evidence',[])):
+        query=link['query']
+        if query=='main':
+            candidates=data.get('journal_records',[])
+            link_path='journal_records'
+        else:
+            candidates=[]
+            link_path=''
+            for position,source in enumerate(data.get('event_search',{}).get('queries',[])):
+                if source['query']==query:
+                    candidates=source.get('records',[])
+                    link_path=f'event_search.queries[{position}].records'
+                    break
+        reference=dict(link['reference'],candidate_index=link['index'])
+        linked,explanation=_journal(reference,candidates)
+        values.append({'Source reference':reference,'Resolution':explanation,
+                       'Retained source evidence':[{'Location':f'{link_path}[{index}]','Original evidence':record}
+                                                   for index,record in linked]})
+    atop_links=finding.get('network_service_association',{}).get('atop_evidence',[]) if 'network_service_association' in keys else ()
+    for reference in atop_links:
+        matches,explanation=_atop(data,reference)
+        values.append({'Source reference':reference,'Resolution':explanation,
+                       'Retained source evidence':[{'Location':location,'Original evidence':sample}
+                                                   for location,sample in matches]})
     return {'Scope':name,'References':values,'Limits':list(LIMITS)}

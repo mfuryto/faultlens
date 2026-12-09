@@ -88,13 +88,17 @@ async def collect(page,settings):
     return await collect_arguments(arguments(page,settings))
 
 
-async def collect_service(unit, *, since_us=None, until_us=None):
+async def collect_service(unit, *, since_us=None, until_us=None, boot_id=None):
     from .commands import validate_service_unit
-    from .journal import validate_window
+    from .journal import BOOT_ID,validate_window
     validate_window(since_us,until_us)
     if (since_us is None)!=(until_us is None):
         raise ValueError('Service period requires both time boundaries')
     args=['service','--unit',validate_service_unit(unit),'--json']
+    if boot_id is not None:
+        if not isinstance(boot_id,str) or not BOOT_ID.fullmatch(boot_id):
+            raise ValueError('Invalid service journal boot filter')
+        args+=['--boot-id',boot_id]
     if since_us is not None:
         args+=['--since-us',str(since_us),'--until-us',str(until_us)]
     return await collect_arguments(args)

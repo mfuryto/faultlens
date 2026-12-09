@@ -8,6 +8,12 @@ REASONS={
     'ambiguous_journal_clock_mapping':'Journal wall-clock mapping varied too much to anchor replay safely. A recording was not guessed from these times.',
     'recording_collection_unavailable':'The requested recording could not be collected within the existing access, format or resource limits. The failure does not identify which condition caused it.',
     'unsupported_or_ambiguous_samples':'The recording output was unsupported or ambiguous; no successful sample prefix was retained.',
+    'recording_missing':'The standard date-named recording or its directory was not found.',
+    'atop_tool_missing':'The Atop replay tool is unavailable.',
+    'recording_permission_denied':'Existing permissions do not allow the recording to be opened.',
+    'combined_replay_limit':'The combined replay exceeded the byte or sample limit.',
+    'no_usable_recording_dates':'None of the selected dates yielded usable samples.',
+    'unsupported_recording_calendar':'The inquiry dates could not be mapped to supported local recording filenames.',
     'no_samples_in_window':'No usable samples were retained in the requested replay window. This does not prove the recording is empty outside that window.',
 }
 LIMITS=[
@@ -29,7 +35,7 @@ def recording_view(source):
     if state=='not_requested':
         observed='Historical recording not requested'
         meaning.append('Replay is optional. No missing recording or tool is inferred from an unrequested feature.')
-    elif state!='available':
+    elif state not in {'available','partial'}:
         observed='Historical recording unavailable'
         meaning.append(REASONS.get(source.get('reason'),'The requested source did not provide a usable recording window; absence of an incident or recording is not established.'))
     else:
@@ -40,23 +46,32 @@ def recording_view(source):
                 +str(coverage['overlapping_intervals'])+' overlapping intervals, '+str(coverage['reset_samples'])+' RESET samples.')
         else:
             meaning.append('Interval coverage was not established; no continuous history is inferred.')
-        meaning.append('A bounded replay window from one recording was examined. Host/boot identity remains unverified.')
+        if state=='partial':
+            meaning.append('Recording coverage is partial. Inspect the date results below.')
+        meaning.append('Host/boot identity remains unverified.')
         if source.get('correlation_limit_reached'):
             meaning.append('The temporal-overlap reference limit was reached; the displayed relationships are not a complete list.')
-    if 'recording_date' in source:
+    for recording in source.get('recordings',[]):
+        reason=recording['reason']
+        result=REASONS.get(reason,'Replay was unavailable.') if reason else str(recording['samples_retained'])+' additional samples retained.'
+        meaning.append(recording['date']+' | '+result)
+    if source.get('window_clipped'):
+        meaning.append('The inquiry exceeds the two-hour replay limit. Only the displayed portion was examined.')
+    if 'recording_date' in source and 'recordings' not in source:
         meaning.append('Requested recording filename date: '+source['recording_date']+'. This selects a recording, not a verified event date or boot identity.')
     if 'window_start_s' in source and 'window_end_s' in source:
         meaning.append('Requested replay window (UTC): '+utc_time(source['window_start_s'])+' to '+utc_time(source['window_end_s'])+'. This is not an incident boundary.')
     return {'Observed':observed,'What it means':meaning,'What you can do':[
         'Review the requested recording date, window and coverage in technical details before relating samples to a symptom.',
-        'Use existing recording/access settings only; this view does not install a recorder, replay another date or change retention.'],
+        'Use existing recording and access settings. This view never installs a recorder or changes retention.'],
         'Evidence limits':list(LIMITS),'Technical details':source}
 
 
 def sample_label(sample):
     timestamp=utc_time(sample['timestamp_s'])
     return ('Sample '+str(sample['sample_index'])+' | '+timestamp+' | '+duration(sample['interval_s'])
-            +(' | RESET aggregate' if sample['since_boot'] else ' recorded interval'))
+            +(' | RESET aggregate' if sample['since_boot'] else ' recorded interval')
+            +(' | '+sample['recording_date'] if sample.get('recording_date') else ''))
 
 
 def sample_measurements(sample):

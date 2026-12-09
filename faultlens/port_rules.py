@@ -145,3 +145,62 @@ def translations(indexed,sources):
                 'hooks':entry['hooks'],'family':entry['family'],'external_access':'Unknown',
                 'meaning':'Translation declaration only; predicates, chain reachability, forwarding, target namespace/service and return path remain unverified.'})
     return rows
+
+
+MAX_ORDER_FINDINGS = 32
+
+
+def terminal_match(rule):
+    """Return the narrow stateless selector and verdict used for adjacent-rule checks."""
+    expressions = rule['original']['expr']
+    if len(expressions) not in (1, 2) or expressions[-1] not in ({'accept': None}, {'drop': None}):
+        return None
+    verdict = next(iter(expressions[-1]))
+    if len(expressions) == 1:
+        return (), verdict
+    expression = expressions[0]
+    if set(expression) != {'match'}:
+        return None
+    match = expression['match']
+    if not isinstance(match, dict) or set(match) != {'op', 'left', 'right'} or match['op'] != '==':
+        return None
+    destination_port = match['right']
+    if type(destination_port) is not int or not 0 <= destination_port <= 65535:
+        return None
+    for protocol in ('tcp', 'udp'):
+        if match['left'] == {'payload': {'protocol': protocol, 'field': 'dport'}}:
+            return (protocol, destination_port), verdict
+    return None
+
+
+def adjacent_rule_order(source):
+    """Recognize simple shadowing within one captured nftables filter chain."""
+    if source['state'] != 'available':
+        return [], False
+    snapshot = source['data']
+    eligible = {(chain['family'], chain['table'], chain['name']) for chain in snapshot['chains']
+                if chain['family'] in ('ip', 'ip6', 'inet') and chain['hook'] in ('input', 'forward')
+                and chain['original'].get('type') == 'filter'}
+    recent = {}
+    findings = []
+    for index, rule in enumerate(snapshot['rules']):
+        key = (rule['family'], rule['table'], rule['chain'])
+        if key not in eligible:
+            continue
+        current = terminal_match(rule)
+        previous = recent.get(key)
+        recent[key] = (index, current)
+        if current is None or previous is None or previous[1] is None:
+            continue
+        earlier_index, (selector, earlier_verdict) = previous
+        current_selector, current_verdict = current
+        if selector and selector != current_selector:
+            continue
+        if len(findings) == MAX_ORDER_FINDINGS:
+            return findings, True
+        findings.append({'source': 'nftables', 'earlier_rule_index': earlier_index, 'later_rule_index': index,
+                         'state': 'Redundant terminal rule' if earlier_verdict == current_verdict
+                                  else 'Later verdict shadowed',
+                         'reason': f'Any packet matching the later {current_verdict} would already match the '
+                                   f'preceding {earlier_verdict}, which terminates evaluation in this chain.'})
+    return findings, False

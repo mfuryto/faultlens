@@ -123,14 +123,20 @@ class DemoWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(app.query('#demo-banner'))
                 self.assertTrue(all(data['synthetic_demo']['native_collection'] is False for data in app.snapshots.values()))
 
-    async def test_unmatched_and_unavailable_workspaces_remain_distinct(self):
+    async def test_findings_and_evidence_availability_are_displayed_separately(self):
         with no_native_access():
-            for scenario,expected in (('no-match','No supported fault'),('unavailable','could not be assessed')):
+            for scenario,expected in (('oom','OOM'),('no-match','No supported fault'),('unavailable','could not be assessed')):
                 app=make_app(scenario)
                 async with app.run_test(size=(80,24)) as pilot:
                     await self.wait_until(pilot,lambda: app.page==4)
                     app.select_page(5)
                     await self.wait_until(pilot,lambda: 5 in app.snapshots and app.job is None)
-                    self.assertIn(expected,str(app.query_one('#summary-5',Static).render()))
+                    summary=str(app.query_one('#summary-5',Static).render())
+                    self.assertIn(expected,summary)
+                    self.assertIn('Assessment',summary)
+                    coverage=str(app.query_one('#status-line',Static).render())
+                    self.assertIn('Evidence',coverage)
+                    self.assertNotIn(expected,coverage)
+                    self.assertIn('Source unavailable' if scenario=='unavailable' else 'Source data retained',coverage)
                     self.assertEqual('unavailable' if scenario=='unavailable' else 'available',app.snapshots[5]['state'])
                     self.assertEqual('Unknown',app.snapshots[5]['root_cause'])

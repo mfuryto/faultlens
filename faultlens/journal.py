@@ -12,9 +12,88 @@ MAX_RECORDS = 500
 MAX_BYTES = 262144
 MAX_REALTIME_US = 253402300799999999
 UNIT_START_FAILED = 'be02cf6855d2428ba40df7e9d022f03d'
+UNIT_STARTING = '7d4958e842da4a758f6c1cdc7b361dc5'
+UNIT_STARTED = '39f53479d3a045ac8e11786248231fbf'
+UNIT_STOPPED = '9d1aaa27d60140bd96365438aad20286'
+UNIT_RESTART_SCHEDULED = '5eb03494b6584870a536b337290809b3'
+UNIT_FAILURE_RESULT = 'd9b373ed55a64feb8242e02dbe79a49c'
+SERVICE_LIFECYCLE = {
+    UNIT_START_FAILED: 'failed', UNIT_FAILURE_RESULT: 'failed',
+    UNIT_RESTART_SCHEDULED: 'restart', UNIT_STARTING: 'starting',
+    UNIT_STARTED: 'started', UNIT_STOPPED: 'stopped',
+}
+UNIT_RELOADING = 'd34d037fff1847e6ae669a370e694725'
+UNIT_RELOADED = '7b05ebc668384222baa8881179cfda54'
+INVALID_CONFIGURATION = 'c772d24e9a884cbeb9ea12625c306c01'
+MANAGER_RELOAD_MESSAGES = ('Reloading.', 'Reloading...')
+SYSTEMD_EVENT_IDS = (*SERVICE_LIFECYCLE, UNIT_RELOADING, UNIT_RELOADED, INVALID_CONFIGURATION)
+UNIT_OOM_KILL = 'fe6faa94e7774663a0da52717891d8ef'
 SHUTDOWN_REQUEST = '98268866d1d54a499c4e98921d93bc40'
 JOURNAL_DROPPED = 'a596d6fe7bfa4994828e72309e95d61e'
 JOURNAL_MISSED = 'e9bf28e6e834481bb6f48f548ad13606'
+
+SYSTEMD_UNIT_FIELDS = ('_SYSTEMD_UNIT', 'UNIT', 'OBJECT_SYSTEMD_UNIT', 'COREDUMP_UNIT')
+SYSTEMD_INVOCATION_FIELDS = ('_SYSTEMD_INVOCATION_ID', 'INVOCATION_ID', 'OBJECT_SYSTEMD_INVOCATION_ID')
+SYSTEMD_FIELDS = (*SYSTEMD_UNIT_FIELDS, *SYSTEMD_INVOCATION_FIELDS, 'JOB_RESULT', 'JOB_ID', 'JOB_TYPE',
+                  'CONFIG_FILE', 'CONFIG_LINE')
+UNIT_NAME = re.compile(
+    r'(?:[A-Za-z0-9:_.@-]|\\x[0-9a-fA-F]{2})+\.'
+    r'(?:service|socket|device|mount|automount|swap|target|path|timer|slice|scope)'
+)
+INVOCATION_ID = re.compile(r'[0-9a-f]{32}')
+BLOCK_DEVICE = re.compile(r'b(?:0|[1-9][0-9]{0,3}):(?:0|[1-9][0-9]{0,6})')
+JOB_RESULT = re.compile(r'[a-z][a-z0-9-]{0,63}')
+
+
+CONTAINER_FIELDS = ('_EXE', 'PODMAN_EVENT', 'PODMAN_TYPE', 'PODMAN_ID', 'PODMAN_NAME', 'CONTAINER_ID_FULL')
+CONTAINER_ACTIONS = ('start', 'stop', 'restart', 'die', 'died')
+CONTAINER_ID = re.compile(r'[0-9a-f]{64}')
+CONTAINER_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
+PODMAN_EXECUTABLES = ('/usr/bin/podman', '/bin/podman', '/usr/local/bin/podman')
+CRON_EXECUTABLES = ('/usr/sbin/cron', '/usr/sbin/crond', '/sbin/cron', '/sbin/crond')
+NETWORKD_EXECUTABLES = ('/usr/lib/systemd/systemd-networkd', '/lib/systemd/systemd-networkd')
+NFT_EXECUTABLES = ('/usr/sbin/nft', '/usr/bin/nft', '/sbin/nft', '/usr/local/sbin/nft')
+
+
+def container_metadata(item):
+    fields = {}
+    for key in CONTAINER_FIELDS:
+        value = item.get(key)
+        if not isinstance(value, str) or len(value) > 128:
+            continue
+        if ((key == '_EXE' and value in (*PODMAN_EXECUTABLES, *NFT_EXECUTABLES))
+                or (key == 'PODMAN_EVENT' and value in CONTAINER_ACTIONS)
+                or (key == 'PODMAN_TYPE' and value == 'container')
+                or (key in {'PODMAN_ID', 'CONTAINER_ID_FULL'} and CONTAINER_ID.fullmatch(value))
+                or (key == 'PODMAN_NAME' and CONTAINER_NAME.fullmatch(value))):
+            fields[key] = value
+    return tuple(fields.items())
+
+
+def systemd_metadata(item):
+    """Keep valid optional fields individually, preserving the original field names."""
+    values, rejected = [], []
+    for key in SYSTEMD_FIELDS:
+        if key not in item:
+            continue
+        value = item[key]
+        if not isinstance(value, str) or len(value) > 255:
+            valid = False
+        elif key in SYSTEMD_UNIT_FIELDS:
+            valid = UNIT_NAME.fullmatch(value) and not value.startswith('@') and value.count('@') <= 1
+        elif key in SYSTEMD_INVOCATION_FIELDS:
+            valid = INVOCATION_ID.fullmatch(value) and value != '0' * 32
+        elif key in {'JOB_ID', 'CONFIG_LINE'}:
+            valid = re.fullmatch(r'[1-9][0-9]{0,9}', value) and int(value) <= 4294967295
+        elif key == 'CONFIG_FILE':
+            valid = all(char.isprintable() for char in value) and bool(value.strip())
+        else:
+            valid = JOB_RESULT.fullmatch(value)
+        if valid:
+            values.append((key, value))
+        else:
+            rejected.append(key)
+    return tuple(values), tuple(rejected)
 
 
 def validate_window(since_us=None, until_us=None):
@@ -45,6 +124,12 @@ class Entry:
     priority: str = ''
     uid: str = ''
     raw_message: object = None
+    unit_metadata: tuple[tuple[str, str], ...] = ()
+    rejected_unit_metadata: tuple[str, ...] = ()
+    kernel_device: str | None = None
+    reported_errno: int | None = None
+    container_fields: tuple[tuple[str, str], ...] = ()
+    runtime_executable: str | None = None
 
     def reference(self) -> dict:
         return {'source': 'systemd-journal', 'boot_id': self.boot_id,
@@ -54,10 +139,24 @@ class Entry:
 
 def evidence_record(entry):
     """Local administrator view; preserve original MESSAGE and an actionable cursor."""
-    return {'reference': dict(entry.reference(), cursor=entry.cursor),
+    record = {'reference': dict(entry.reference(), cursor=entry.cursor),
             'metadata': {'transport': entry.transport, 'uid': entry.uid, 'pid': entry.pid,
                          'comm': entry.comm, 'message_id': entry.message_id, 'priority': entry.priority},
             'message': entry.raw_message, 'analysis_text_available': entry.message is not None}
+
+    if entry.reported_errno is not None:
+        record['metadata']['reported_errno'] = entry.reported_errno
+    if entry.kernel_device is not None:
+        record['metadata']['kernel_device'] = entry.kernel_device
+    if entry.unit_metadata:
+        record['unit_metadata'] = dict(entry.unit_metadata)
+    if entry.rejected_unit_metadata:
+        record['rejected_unit_metadata'] = list(entry.rejected_unit_metadata)
+    if entry.runtime_executable is not None:
+        record['metadata']['runtime_executable'] = entry.runtime_executable
+    if entry.container_fields:
+        record['container_fields'] = dict(entry.container_fields)
+    return record
 
 
 def boots(text: str) -> list[Boot]:
@@ -156,9 +255,25 @@ def entries(text: str, boot_id: str, *, validator=None) -> tuple[list[Entry], bo
         if not isinstance(message, str) or len(message) > 8192:
             message = None
             unsupported += 1
+        unit_metadata, rejected_unit_metadata = systemd_metadata(item)
+        device = item.get('_KERNEL_DEVICE')
+        if (item.get('_TRANSPORT') != 'kernel' or not isinstance(device,str)
+                or not BLOCK_DEVICE.fullmatch(device)):
+            device = None
+        elif any(int(number)>limit for number,limit in zip(device[1:].split(':'),(4095,1048575))):
+            device = None
+        reported_errno = item.get('ERRNO')
+        if isinstance(reported_errno,str) and re.fullmatch(r'[1-9][0-9]{0,3}',reported_errno) and int(reported_errno)<=4095:
+            reported_errno = int(reported_errno)
+        else:
+            reported_errno = None
+        executable = item.get('_EXE')
+        if executable not in (*CRON_EXECUTABLES, *NETWORKD_EXECUTABLES):
+            executable = None
         entry = Entry(boot_id, realtime, monotonic, cursor, item.get('_TRANSPORT', ''),
                       item.get('_PID', ''), item.get('_COMM', ''), item.get('MESSAGE_ID', ''), message,
-                      item.get('PRIORITY', ''), item.get('_UID', ''), item.get('MESSAGE'))
+                      item.get('PRIORITY', ''), item.get('_UID', ''), item.get('MESSAGE'),
+                      unit_metadata, rejected_unit_metadata, device, reported_errno, container_metadata(item), executable)
         if validator is not None and not validator(entry):
             raise ValueError('Unexpected journal candidate')
         result.append(entry)

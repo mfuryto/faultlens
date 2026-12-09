@@ -10,6 +10,11 @@ class Runner(FirewallRunner):
     def __init__(self,maximum=False):
         super().__init__(maximum)
         for command in (Command.NETWORK_ADDRESSES,Command.NETWORK_ROUTES4,Command.NETWORK_ROUTES6):self.results[command]=reply(command)
+        standard = [{'priority': 0, 'src': 'all', 'table': 'local'},
+                    {'priority': 32766, 'src': 'all', 'table': 'main'}]
+        self.results[Command.NETWORK_RULES4] = Result('completed', json.dumps(
+            standard + [{'priority': 32767, 'src': 'all', 'table': 'default'}]), 0)
+        self.results[Command.NETWORK_RULES6] = Result('completed', json.dumps(standard), 0)
         self.results[Command.LISTENERS4]=Result('completed',
             ''.join('tcp LISTEN 0 128 0.0.0.0:'+str(22)+' 0.0.0.0:* users:(("synthetic-worker",pid=42,fd='+str(i+3)+'))\n' for i in range(128)) if maximum else
             'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("synthetic-worker",pid=42,fd=3))\n'

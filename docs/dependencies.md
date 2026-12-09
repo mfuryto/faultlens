@@ -21,7 +21,11 @@ Run with existing access; unavailable evidence does not trigger privilege escala
 | systemd-analyze | check --history merged journald configuration | Optional; uses portable cat-config without --tldr; output compatibility is checked at collection time |
 | ss | network/security --sockets; owner reporting with --network-context | Optional numeric local TCP/UDP snapshot and reported owners; existing permissions/namespaces apply |
 | ip | network/security --network-context; current workspace Network/Signals | Optional numeric addresses/link state and separate IPv4/IPv6 route entries; commonly provided with ss by iproute2 |
+| bridge | ports --simulate; TUI firewall simulation | Optional local bridge ports, VLAN memberships and forwarding database from iproute2 |
+| busctl | firewall and Network/Firewall | Optional read-only Firewalld zone context through the existing system bus, with daemon activation disabled |
 | atop | diagnose --atop-date | Optional replay tool; recordings must already exist; Faultlens does not install or enable a recorder |
+| git | Investigate etckeeper path history | Optional local object-history reader; requires an existing Git-backed etckeeper repository and readable metadata |
+| docker | Investigate container event history | Optional read of the recent event buffer through the existing local engine socket. Podman history uses the journal and needs no Podman command. |
 | free, df | scripts/validate_local.py | Optional comparison tools; ordinary status reads procfs/statvfs directly |
 
 On typical Debian/Ubuntu systems, the systemd tools are provided by the systemd

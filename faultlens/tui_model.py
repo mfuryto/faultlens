@@ -455,7 +455,7 @@ class Session:
             'boot_selector': 'Optional: clear for all accessible boots, or choose an index from -128 to 0 / visible 32-character ID. Problems now and selected-period actions start unfiltered.',
             'sample_seconds': '0.05 to 1 second. Actual elapsed time controls counter rates.',
             'boot_count': '1 to 7 visible previous boots; include_current opts in to current boot.',
-            'atop_date': 'Empty disables replay; otherwise an existing YYYYMMDD recording. atop_extended requires a date. Source host/boot identity stays unverified.',
+            'atop_date': 'Empty disables replay. Investigate chooses recording dates from its time window. Technical Diagnose uses the YYYYMMDD filename date.',
             'since_us/until_us': 'Explicit date/time with Z or numeric timezone offset; empty clears. Existing Unix microseconds also work. Start must not exceed end; all requested journal searches share the bounds.',
             'Scope': 'system_journal selects accessible system journals without elevation. Other source toggles request their existing read-only adapters.',
             'Privacy': 'No masking of collected administrator evidence. Controls are escaped; no clipboard, shell, report export or upload is provided.',

@@ -8,6 +8,7 @@ from .models import report
 from .journal import BOOT_ID,validate_window
 from .linux import LinuxSources
 from . import firewall_rules as rules
+from . import firewalld
 from . import firewall_history as history
 
 MAX_JAILS=8
@@ -106,6 +107,48 @@ def collect(runner=None,*,sources=None,window='day',since_us=None,until_us=None,
                 'initiator_reported':'Fail2ban jail status','human_initiator':'Unknown','enforcement':'Unverified; conditional rules and path require review'})
     available=sum(source['state']=='available' for source in data['sources'].values())
     data['state']='available' if available==len(data['sources']) else 'partial' if available else 'unavailable'
+    # Optional frontend context does not affect kernel-rule or Fail2ban coverage.
+    for key, command, parser in (
+        ('firewalld_active_zones', Command.FIREWALLD_ACTIVE_ZONES, rules.firewalld_active_zones),
+        ('firewalld_default_zone', Command.FIREWALLD_DEFAULT_ZONE, rules.firewalld_default_zone),
+    ):
+        read(key, lambda command=command: runner.run(command), parser)
+    zone_data = data['sources']['firewalld_active_zones']['data'] or {}
+    default = (data['sources']['firewalld_default_zone']['data'] or {}).get('zone')
+    if data['sources']['firewalld_active_zones']['state'] == 'available' or default:
+        for key, command, parser in (
+            ('firewalld_policies', Command.FIREWALLD_POLICIES, firewalld.policy_names),
+            ('firewalld_active_policies', Command.FIREWALLD_ACTIVE_POLICIES, firewalld.active_policies),
+        ):
+            read(key, lambda command=command: runner.run(command), parser)
+    active = (data['sources'].get('firewalld_active_policies', {}).get('data') or {}).get('policies', {})
+    known = (data['sources'].get('firewalld_policies', {}).get('data') or {}).get('names', [])
+    policies = sorted(active) + sorted(set(known) - set(active))
+    zones = sorted({zone['name'] for zone in zone_data.get('zones', [])} - {default})
+    if default:
+        zones.insert(0, default)
+    data['firewalld_details_capped'] = any(len(items) > firewalld.MAX_OBJECTS for items in (policies, zones))
+    detail_reader = getattr(runner, 'read_firewalld_settings', None)
+    for kind, objects, parser in (('policy', policies, firewalld.policy_settings),
+                                  ('zone', zones, firewalld.zone_rich_rules)):
+        for name in objects[:firewalld.MAX_OBJECTS]:
+            read(f'firewalld_{kind}:{name}',
+                 lambda: detail_reader(kind, name) if detail_reader else Result('unavailable'), parser)
+    service_names = firewalld.referenced_services(data['sources'])
+    scheduled = set(service_names)
+    # The queue can grow as definitions reveal includes. Its preview stays capped.
+    for index in range(firewalld.MAX_SERVICES):
+        if index >= len(service_names):
+            break
+        name = service_names[index]
+        source = read(f'firewalld_service:{name}',
+                      lambda: detail_reader('service', name) if detail_reader else Result('unavailable'),
+                      firewalld.service_settings)
+        for child in (source['data'] or {}).get('settings', {}).get('includes', ()):
+            if child not in scheduled:
+                scheduled.add(child)
+                service_names.append(child)
+    data['firewalld_services_capped'] = len(scheduled) > firewalld.MAX_SERVICES
     data['collected_at']=datetime.now(timezone.utc).isoformat();return data
 
 

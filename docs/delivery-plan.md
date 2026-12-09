@@ -163,7 +163,7 @@ remains an operator check. The original step merged without a release; the owner
 
 Post-release stabilization merged in PR #73. The owner then approved the next
 sequence: **SSH authentication statistics → firewall/Fail2ban → port accessibility**.
-The [approved next sequence](next-development-plan.md) defines outcomes and acceptance.
+The SSH, firewall and port architecture notes below record the approved outcomes. The [current development plan](next-development-plan.md) reconciles that delivery with the proposed root cause analysis work.
 SSH statistics merged in PR #74 and firewall/Fail2ban in PR #75. Port accessibility merged in PR #76, completing the approved sequence. See [port scope and acceptance](architecture/port-accessibility.md) and
 [firewall evidence](architecture/firewall-fail2ban.md). Earlier proposed service-history/resource/storage work is deferred, and broad
 package/CVE auditing remains possible future scope.

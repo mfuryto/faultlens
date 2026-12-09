@@ -74,6 +74,13 @@ def port_detail(row,data):
             assessments.append(backend['source']+' | destination '+str(flow.get('destination') or 'not resolved')+' | candidate ingress '+
                 (', '.join(flow.get('candidate_ingress_interfaces') or []) or 'not resolved')+' | '+flow['state'].replace('_',' ')+': '+flow['reason'])
             for chain in flow.get('input_chains',[]):assessments.append('Base policy: '+backend['source']+' / '+chain['table']+' / '+chain['chain']+' = '+str(chain['policy']))
+    comparison = row.get('family_comparison')
+    family_detail = {}
+    if comparison:
+        family_detail['IPv4 / IPv6 INPUT comparison'] = comparison['state'] + ': ' + comparison['reason']
+        if 'verdicts' in comparison:
+            family_detail['Paired listener decisions'] = [f'IPv{family}: {state}'
+                                                         for family, state in comparison['verdicts'].items()]
     return {'What it means':row['binding']['meaning'],
         'Observed binding':'IPv'+str(row['family'])+' '+row['protocol'].upper()+' '+row['local']['original'],
         'Binding category':row['binding']['kind'],'Candidate local addresses':row['binding']['addresses'] or ['No assigned-address association established; address collection may be unavailable or the binding may be nonlocal.'],
@@ -81,7 +88,7 @@ def port_detail(row,data):
         'Reported owner / current service':row['owners'] or ['No owner was reported by ss under existing access. Root access does not guarantee complete attribution. Port numbers alone do not identify the application.'],
         'IPv4 / IPv6':row['binding']['ipv4_via_ipv6'],
         'Conditional policy':str(len(row['policy_references']))+' candidate references; '+('preview capped; ' if row['policy_preview_capped'] else '')+'open Policy to inspect actual conditions, chain ancestry and defaults. The supported INPUT assessment is separate from a complete packet-path verdict.',
-        'Firewall INPUT assessment':row['firewall']['summary'],
+        'Firewall INPUT assessment':row['firewall']['summary'], **family_detail,
         'Assessment scope':row['firewall']['scope'],
         'Assessed targets and base policies':assessments or ['No usable policy source was collected.'],
         'Other policy coverage':row['firewall']['coverage'],
@@ -100,7 +107,7 @@ def table(kind,data,options=None):
     if kind=='ports_report':
         return 'Port accessibility evidence',('Evidence','Scope','Assessment','Next step'),[
             Entry((label,'Current local evidence','External access unverified','Enter opens'),data,view(data),'ports_'+key)
-            for key,label in (('listeners','Ports / owners'),('translations','Forwarding / NAT'),('sources','Source coverage'))]
+            for key,label in (('listeners','Ports / owners'),('translations','Forwarding / NAT'),('rule_order','Rule order'),('sources','Source coverage'))]
     if kind=='ports_listeners':
         for i,row in enumerate(data['ports']):
             if 'port_indices' in options and i not in options['port_indices']:continue
@@ -132,6 +139,25 @@ def table(kind,data,options=None):
             rows.append(Entry((ref['source']+' / '+chain['name'],'Default',str(chain['policy']),chain['hook']),chain,
                 {'What it means':'This default applies only if evaluation reaches the end of this base chain; other chains/hooks and paths still apply.','Reported chain':chain}))
         return 'Candidate policy references and base defaults',('Source / chain','Handle / type','Reported action','Hook context'),rows
+    if kind == 'ports_rule_order':
+        for finding in data.get('rule_order', ()):
+            snapshot = data['sources'][finding['source']]['data']
+            earlier = snapshot['rules'][finding['earlier_rule_index']]
+            later = snapshot['rules'][finding['later_rule_index']]
+            rows.append(Entry((f"{later['family']} {later['table']}/{later['chain']}", str(earlier['handle']),
+                               str(later['handle']), finding['state']), finding,
+                              {'Assessment': finding['reason'], 'Earlier rule': earlier['original'],
+                               'Later rule': later['original']}))
+        if data['sources']['nftables']['state'] != 'available':
+            coverage = 'nftables snapshot unavailable.'
+        elif data.get('rule_order_capped'):
+            coverage = 'Preview limit reached.'
+        else:
+            coverage = 'Preview complete for supported pairs.' if rows else 'No findings among supported pairs.'
+        rows.append(Entry(('Coverage', '', '', coverage), data,
+                          {'Scope': 'Adjacent literal TCP/UDP port matches and unconditional accept/drop rules '
+                                    'in captured IP/inet nftables INPUT and FORWARD filter chains.'}))
+        return 'nftables rule order', ('Chain', 'Earlier rule', 'Later rule', 'Assessment'), rows
     if kind=='ports_addresses':keys=('addresses',)
     elif kind=='ports_routes':keys=('routes4','routes6')
     elif kind=='ports_sources':keys=tuple(data['sources'])
@@ -152,6 +178,8 @@ def render(data,out,*,details=False,evidence=False):
     for entry in table('ports_listeners',data)[2]:
         row=entry.original;line(out,' | '.join(entry.cells));line(out,'  Meaning: '+entry.detail['What it means'])
         for assessment in entry.detail['Assessed targets and base policies'][:8]:line(out,'  INPUT: '+assessment)
+        if comparison := entry.detail.get('IPv4 / IPv6 INPUT comparison'):
+            line(out,'  IPv4 / IPv6 INPUT comparison: '+comparison)
         for address in row['binding']['addresses']:
             flags=list(address['address_flags'])+[key for key in ('tentative','dadfailed','deprecated') if address[key]]
             line(out,'  Address: '+address['address']+' on '+address['ifname']+' | '+str(address['operstate'])+' | '+address['kind']+(' | '+', '.join(flags) if flags else ''))
@@ -163,6 +191,11 @@ def render(data,out,*,details=False,evidence=False):
     for entry in table('ports_translations',data)[2]:
         line(out,' | '.join(entry.cells));line(out,'  Meaning: '+entry.detail['What it means'])
         for condition in entry.detail['Published port conditions']:line(out,'  Condition: '+condition)
+    if data.get('rule_order') or data.get('rule_order_capped'):
+        for entry in table('ports_rule_order', data)[2]:
+            line(out, 'Rule order: ' + ' | '.join(entry.cells))
+            if 'Assessment' in entry.detail:
+                line(out, '  ' + entry.detail['Assessment'])
     for key,value in external_check().items():
         if key in {'Where to test','TCP check','UDP check','Record'}:
             for text in value if isinstance(value,list) else [value]:line(out,key+': '+text)

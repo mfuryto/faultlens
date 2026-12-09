@@ -1,6 +1,7 @@
 """Explain firewall expressions and Fail2ban reports without a guessed verdict."""
 import json
 from .investigation import utc
+from .firewalld import MAX_SERVICES, describe_service_tree
 
 
 def view(data):
@@ -16,8 +17,14 @@ def view(data):
     rule_summary=(str(rule_count)+' retained rule expressions, including '+str(blocking)+' conditional drop/reject rules and '+str(defaults)+' default-drop policies.' if snapshots else
         'Kernel rule policy could not be assessed.')
     window=data['requested_window']
-    return {'Answer':'No firewall or Fail2ban evidence could be assessed.' if data['state']=='unavailable' else
-        rule_summary+' '+ban_count,
+    has_firewalld = any(data['sources'].get(key, {}).get('state') == 'available'
+                        for key in ('firewalld_active_zones', 'firewalld_default_zone'))
+    answer = rule_summary + ' ' + ban_count
+    if data['state']=='unavailable' and not has_firewalld:
+        answer = 'No firewall or Fail2ban evidence could be assessed.'
+    if has_firewalld:
+        answer += ' Firewalld zone context is available in Firewalld zones.'
+    return {'Answer':answer,
         'Current versus history':'Rules and jail status describe collection time '+data['collected_at']+'. They do not establish policy at an earlier incident.',
         'Journal scope':data['window']+' | UTC '+utc(window['since_realtime_us'])+' to '+utc(window['until_realtime_us'])+
             ' | optional boot '+str(data['boot_filter'] or 'none')+' | '+data['journal_scope']['requested'],
@@ -112,13 +119,143 @@ def rule_detail(rule,source,snapshot):
         'What you can do':['Inspect the parent chain, incoming jumps, hook and priority, and compare the original rule with the affected traffic/service. No rule is changed.']}
 
 
+def firewalld_context(data):
+    sources = data['sources']
+    active = sources.get('firewalld_active_zones') or {}
+    default = sources.get('firewalld_default_zone') or {}
+    zones = (active.get('data') or {}).get('zones', [])
+    zone = (default.get('data') or {}).get('zone')
+    active_status = (f'{len(zones)} reported zones with explicit bindings' if active.get('state') == 'available'
+                     else 'Active zone bindings unavailable')
+    return zones, {'Active zone status': active_status, 'Default zone': zone or 'Unavailable',
+                   'Scope': 'Current Firewalld frontend context. Zone bindings and the default zone do not '
+                            'establish daemon ownership of a captured kernel rule or an effective packet verdict.'}
+
+
+def firewalld_policy_effects(settings):
+    descriptions = []
+    for key, label in (('services', 'Allow named services where matched'),
+                       ('protocols', 'Allow protocols where matched'), ('icmp_blocks', 'Block ICMP types where matched')):
+        if values := settings.get(key):
+            descriptions.append(f'{label}: {", ".join(values)}')
+    for key, label in (('ports', 'destination'), ('source_ports', 'source')):
+        for port, protocol in settings.get(key, ()):
+            descriptions.append(f'Allow {protocol.upper()} {label} port {port} where matched.')
+    for port, protocol, target_port, target_address in settings.get('forward_ports', ()):
+        descriptions.append(f'Translate {protocol.upper()} destination port {port} to '
+                            f'address {target_address or "unchanged"}, port {target_port or "unchanged"} where matched.')
+    if settings.get('masquerade'):
+        descriptions.append('Apply source masquerading where matched.')
+    return descriptions
+
+
+def firewalld_policy_rows(data):
+    sources = data['sources']
+    inventory = sources.get('firewalld_policies', {})
+    active_source = sources.get('firewalld_active_policies', {})
+    active = (active_source.get('data') or {}).get('policies', {})
+    known = (inventory.get('data') or {}).get('names', [])
+    for name in sorted(set(known) | set(active)):
+        source = sources.get('firewalld_policy:' + name, {})
+        settings = (source.get('data') or {}).get('settings', {})
+        configured = {key: settings.get(key) for key in ('ingress_zones', 'egress_zones')}
+        direction = active.get(name, configured)
+        ingress, egress = direction['ingress_zones'], direction['egress_zones']
+        def zones(value):
+            if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+                return 'Unverified'
+            return ', '.join(value) or 'None reported'
+        if name in active:
+            activity = 'Active when read'
+        elif active_source.get('state') == 'available':
+            activity = 'Not in active snapshot'
+        else:
+            activity = 'Activity unverified'
+        target = settings.get('target')
+        targets = {'ACCEPT': 'Accept', 'DROP': 'Drop silently', 'REJECT': 'Reject with a response',
+                   'CONTINUE': 'Continue evaluation'}
+        context = {'Activity': activity, 'Ingress zones': zones(ingress), 'Egress zones': zones(egress),
+                   'Zone meaning': 'HOST means local host traffic. ANY covers regular zones and excludes HOST.',
+                   'Priority': settings.get('priority', 'Unavailable'), 'Target': target or 'Unavailable',
+                   'Target meaning': (targets[target] + ' if traffic reaches this policy target.'
+                                      if target in targets else 'The fallback action is unverified.'),
+                   'Reported rules': firewalld_policy_effects(settings) or ['No supported declarations reported.'],
+                   'Settings': settings,
+                   'Scope': 'Frontend policy configuration. Zone selection, ordering, other hooks and kernel enforcement remain unverified.'}
+        for service in settings.get('services', ()):
+            details, gaps = describe_service_tree(service, sources)
+            context.setdefault('Service definitions', []).extend(details + gaps)
+        if name in active and any(configured[key] is not None and configured[key] != direction[key]
+                                  for key in configured):
+            context['Coverage gap'] = 'Direction differs across sequential requests. Effective direction is uncertain.'
+        yield name, context
+
+
+def firewalld_rich_rows(data):
+    for source_name, source in data['sources'].items():
+        if not source_name.startswith(('firewalld_zone:', 'firewalld_policy:')):
+            continue
+        kind, name = source_name.removeprefix('firewalld_').split(':', 1)
+        if source.get('data') is None:
+            yield kind, name, {'state': 'Unavailable', 'meaning': 'Rich rules could not be read.'}
+            continue
+        for rule in source['data']['rich_rules']:
+            if service := rule.get('service'):
+                details, gaps = describe_service_tree(service, data['sources'], family=rule.get('family'),
+                                                      rule_destination=rule['destination_match'])
+                rule = {**rule, 'service_details': details + gaps,
+                        'state': 'Service scope unresolved' if gaps else rule['state']}
+            yield kind, name, rule
+
+
+def firewalld_policy_coverage(data):
+    sources = data['sources']
+    configured = sources.get('firewalld_policies', {})
+    active = sources.get('firewalld_active_policies', {})
+    return {'Inventory': 'Read' if configured.get('state') == 'available' else 'Unavailable',
+            'Active policies': 'Read' if active.get('state') == 'available' else 'Unavailable',
+            'Detail limit': 'Some zone or policy details were omitted.' if data.get('firewalld_details_capped')
+                            else 'At most eight policies and eight active or default zones are examined.',
+            'Service limit': ('Some referenced service definitions were omitted.' if data.get('firewalld_services_capped')
+                              else f'At most {MAX_SERVICES} referenced service definitions are read.'),
+            'Scope': 'Rich-rule actions apply only if reached and matched. Equal-priority ordering, service definitions '
+                     'and the effective kernel path can remain unresolved.'}
+
+
 def table(kind,data,options=None):
     from .workspace import Entry
     options=options or {};rows=[]
     if kind=='firewall_report':
         return 'Firewall / Fail2ban retained evidence',('Source / evidence','Meaning','State','Next step'),[
             Entry((label,'Current snapshot / retained logs',data['state'],'Enter opens evidence'),data,view(data),'firewall_'+key)
-            for key,label in (('rules','Rules'),('chains','Chains / defaults'),('sets','Address sets'),('jails','Fail2ban jails'),('bans','Reported bans'),('sources','Source coverage'))]
+            for key,label in (('rules','Rules'),('chains','Chains / defaults'),('sets','Address sets'),('firewalld','Firewalld zones'),('firewalld_policies','Firewalld policies'),
+                              ('firewalld_rich','Firewalld rich rules'),('jails','Fail2ban jails'),('bans','Reported bans'),('sources','Source coverage'))]
+    if kind == 'firewall_firewalld':
+        zones, context = firewalld_context(data)
+        for zone in zones:
+            groups = [f"{source['kind']} {source['value']}" for source in zone['sources']]
+            interfaces = ', '.join(zone['interfaces']) or 'None reported'
+            rows.append(Entry((zone['name'], interfaces, ', '.join(groups) or 'None reported'), zone,
+                              {'Zone': zone['name'], 'Interfaces': interfaces,
+                               'Source bindings': groups or ['None reported'], **context}))
+        rows.append(Entry(('Coverage', context['Active zone status'], 'Default ' + context['Default zone']), data, context))
+        return 'Firewalld runtime zones', ('Zone', 'Interface bindings', 'Source bindings'), rows
+    if kind == 'firewall_firewalld_policies':
+        for name, context in firewalld_policy_rows(data):
+            rows.append(Entry((name, context['Ingress zones'], context['Egress zones'], context['Target']),
+                              context, context))
+        rows.append(Entry(('Coverage', '', '', ''), data, firewalld_policy_coverage(data)))
+        return 'Firewalld runtime policies', ('Policy', 'Ingress', 'Egress', 'Target'), rows
+    if kind == 'firewall_firewalld_rich':
+        for owner, name, rule in firewalld_rich_rows(data):
+            detail = {'Assessment': rule['meaning'], 'Original rule': rule.get('original', 'Unavailable')}
+            if 'service_details' in rule:
+                detail['Service definitions'] = rule['service_details']
+            if 'priority' in rule:
+                detail['Priority'] = str(rule['priority'])
+            rows.append(Entry((f'{owner} {name}', rule['state'], rule['meaning']), rule, detail))
+        rows.append(Entry(('Coverage', '', ''), data, firewalld_policy_coverage(data)))
+        return 'Firewalld rich rules', ('Owner', 'Assessment', 'Meaning'), rows
     if kind=='firewall_sources':
         return 'Independent source coverage',('Source','State','Command / reader','Meaning'),[
             Entry((key,source['state'],source['command_state']+'; exit '+str(source['returncode']),source_detail(key,source)['What it means']),source,
@@ -177,6 +314,31 @@ def render(data,out,*,details=False,evidence=False):
         if source['state']!='available':continue
         for chain in source['data']['chains']:line(out,key+' | chain '+chain['name']+' | hook '+str(chain.get('hook'))+' | priority '+str(chain.get('priority'))+' | policy '+str(chain['policy']))
         for rule in source['data']['rules']:line(out,key+' | '+rule['chain']+' | '+str(rule['verdicts'])+' | '+json.dumps(rule['matches'],ensure_ascii=True))
+    zones, firewalld_summary = firewalld_context(data)
+    line(out, 'Firewalld: ' + firewalld_summary['Active zone status'] +
+         ' | Default zone: ' + firewalld_summary['Default zone'])
+    for zone in zones:
+        interfaces = ', '.join(zone['interfaces']) or 'none reported'
+        bindings = ', '.join(item['value'] for item in zone['sources']) or 'none reported'
+        line(out, f"  {zone['name']} | interfaces {interfaces} | sources {bindings}")
+    for name, context in firewalld_policy_rows(data):
+        line(out, f"  Firewalld policy {name} | {context['Activity']} | "
+             f"{context['Ingress zones']} -> {context['Egress zones']} | "
+             f"priority {context['Priority']} | {context['Target meaning']}")
+        for description in (*context['Reported rules'], *context.get('Service definitions', ())):
+            line(out, '    ' + description)
+        if 'Coverage gap' in context:
+            line(out, '    ' + context['Coverage gap'])
+    for kind, name, rule in firewalld_rich_rows(data):
+        priority = f" | priority {rule['priority']}" if 'priority' in rule else ''
+        line(out, f"  Firewalld rich rule | {kind} {name} | {rule['state']}{priority} | {rule['meaning']}")
+        for description in rule.get('service_details', ()):
+            line(out, '    ' + description)
+        if rule['state'] in ('Unresolved', 'Service scope unresolved'):
+            line(out, '    Original: ' + rule['original'])
+    if data['sources'].get('firewalld_policies'):
+        for label, value in firewalld_policy_coverage(data).items():
+            line(out, f'  Firewalld {label.lower()}: {value}')
     for jail in data['jails']:
         line(out,'Fail2ban jail '+jail['jail']+': '+str(jail['currently_banned'])+' reported current bans; human initiator Unknown.')
         for key,value in jail['settings'].items():line(out,'  '+key+': '+str(value['data']['original'] if value['data'] else 'Unavailable'))

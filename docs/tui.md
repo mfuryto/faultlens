@@ -31,6 +31,11 @@ permissions. No elevation, account/group changes or host configuration writes oc
 
 ## Navigation
 
+The Evidence status line shows collection coverage. The Investigate assessment
+describes what the retained observations support. A readable source can return
+no records, and a record cap or access problem can leave the assessment incomplete.
+Collection and action messages appear below the evidence status.
+
 | Key | Action |
 | --- | --- |
 | Left / Right | Previous / next main section, wrapping at either end |
@@ -289,8 +294,63 @@ reports can occur in multiple queries and are not distinct incidents or independ
 corroboration. No supported match is not an all-clear; unavailable logs are a question
 that could not be answered, not a zero-fault result.
 
-Atop needs an explicit existing date. Multi-boot results need a narrower retained
-scope for optional recording correlation; host/boot identity is still unverified.
+Journal originals retain validated systemd unit, invocation and job-result fields
+when the source reports them. The record view displays the original field names
+so originating and referenced units or invocations stay distinct. Invalid fields
+are identified by name while the rest of the record remains inspectable. See the
+[systemd journal field reference](https://www.freedesktop.org/software/systemd/man/latest/systemd.journal-fields.html).
+
+An OOM finding can name a system service when a nearby kernel victim record has
+the same PID and a supported service cgroup in the same boot. An earlier sender
+record and an explicit manager OOM report can support the invocation when both
+report the same ID. A single source is marked possible, and conflicts leave the
+invocation unresolved. The investigation evaluates up to 32 distinct kernel OOM
+reports for service association and still lists any additional reports. Open the
+finding's original records to check the match.
+A victim's service does not establish what caused memory pressure.
+
+Storage error findings show the reported device name and block-device ID when
+available. A blocked task can link to an earlier error on the same block-device
+ID in the same boot, within the reported minimum blocked time and at most two
+minutes before the detector report. A matching JBD2 thread name or tied times
+can support a possible association. Timing alone leaves the link uncertain.
+Open the original records from the blocked-task finding. Device IDs identify
+the reported block layer and do not establish a physical device failure.
+
+Service failure findings can show a restart schedule, start attempt and later
+successful start job for the same systemd unit within five minutes in the same
+boot. The finding retains the original manager records. A missing start result,
+ambiguous order, conflicting invocation IDs or a later failure or stop leaves
+recovery uncertain. A successful start job still leaves application availability
+and sustained recovery unverified.
+
+A service failure can show a supported network-pressure association when the
+same unit and invocation reported a supported socket operation with structured
+`ENOBUFS` in the preceding minute of the same boot. The original journal records
+are linked. A different or missing invocation, ambiguous ordering, a kernel
+queue report or overlapping Atop pressure leaves attribution uncertain. Current
+counters and listener ownership stay in current context. Neither a pressure
+association nor a queue warning establishes root cause or an attack.
+
+Open **Root cause overview** in Investigate to compare explanations for a retained
+service failure or blocked task. Each case shows its boot, affected component
+when known, support, weakening evidence, missing evidence and a next check.
+The Records button opens the evidence behind the selected explanation.
+Recovery is shown as a separate outcome. A supported relationship can identify
+an affected component or invocation while the overall cause remains unknown.
+The overview is bounded to 12 cases. The underlying findings and source coverage
+remain available for details beyond the overview.
+
+Atop replay remains opt-in through the Atop date setting. Investigate uses the
+inquiry window, including both standard local recording dates when it crosses
+midnight. For inquiries longer than two hours, it shows a bounded replay window
+around the latest retained warning or critical finding, falling back to the last
+retained journal record. With no explicit time bounds, Before restart uses the
+same retained-record anchor. Missing, unreadable and empty dates are shown
+separately. Usable samples remain visible when one date is unavailable. The
+technical Diagnose reader still opens the explicit filename date. Multi-boot
+results need a narrower retained scope for optional recording correlation. Source
+host and boot identity remain unverified.
 Live/archived crash fragments remain independent, without verified boot or event-time
 attribution. These options never configure recording or expose reports externally.
 
@@ -338,10 +398,14 @@ messages show the actual error, meaning and a suggested investigation step.
 source data. Use `r` to refresh and Esc to return or cancel a pending read.
 
 The service view uses the inclusive start and end from **Investigate → A selected
-period** for its system journal query. The period can span multiple boots. In other
-investigation modes, the service view reads the current boot. It shows the current
-manager state alongside up to 200 retained log records. Existing journal access
-determines what is available. Status and log availability remain independent.
+period** for its system journal query. It also uses the resolved boot filter
+from the originating investigation when one exists. Before restart follows the
+resolved previous boot. An unresolved requested boot blocks the service query
+until the inquiry resolves it. Without inquiry scope the default is the current
+boot. It shows the current manager state alongside up to 200 retained log records. Existing journal access
+determines what is available. Within each boot the period view follows monotonic
+journal time. The order between different boots is approximate. Status and log
+availability remain independent.
 See the [service commands and collection limits](cli-reference.md#investigate-one-failed-service).
 
 ## General service workflow (development after 1.0.1)
@@ -388,3 +452,250 @@ terminals wrap the same actions into aligned rows. The selected history window i
 highlighted, and unavailable actions remain visibly disabled until a result loads.
 Controls, refresh/cancellation, saved preferences and original-evidence shortcuts
 are unchanged. Color follows the terminal/theme rather than adding a preference.
+
+
+Open **System changes** in Investigate to review retained package actions and
+systemd lifecycle reports. A start attempt followed by failure supports a
+sequence when the manager reports the same boot, service and invocation.
+Open **Records** to inspect both journal entries. A later lifecycle report is
+shown as occurring after the failure. Conflicting or incomplete evidence leaves
+the relationship uncertain.
+
+Package actions come from dpkg and APT history. APT completion reflects a
+closed transaction without a recorded error. A matching dpkg installed-version
+record can confirm an individual change even when its APT transaction failed.
+The unattended-upgrades log shows reported run outcomes, and APT history can
+identify unattended-upgrade as the initiating program. Candidate package lists
+in unattended-upgrades logs do not establish per-package completion.
+
+A supported package-to-service sequence requires matching APT history and
+terminal intervals, an explicit failed systemd job during configuration of
+the matching package/version, and one retained manager failure for that unit
+inside a short transaction. **Records** opens the manager report. Package
+logs carry no boot or invocation ID and do not establish the cause of the
+service failure. Logs use current host timezone rules. Coverage identifies
+sources that were unreadable, incomplete or over the byte limits.
+
+
+Systemd reports in **System changes** include manager reloads, service reload
+jobs, unit configuration diagnostics and explicit reports that a unit command
+changed or a configuration error blocked startup. A failed reload result can be
+paired with its attempt when boot, unit, job ID and ordering agree and any
+reported invocation IDs are consistent. **Records** opens the source entries.
+A successful reload or nearby configuration diagnostic leaves a later failure
+uncertain, even for the same service. The view shows a reported configuration
+file and line when available. It cannot reconstruct prior file contents or
+attribute edits from current files.
+
+
+Historical configuration observations in **System changes** come from the
+bounded ends of the local auditd log and its first uncompressed rotation, and
+the latest 64 first-parent commits of an existing Git-backed etckeeper
+repository. Auditd records can establish a successful file operation. Opening
+a file for writing leaves modification unverified. Etckeeper identifies
+tracked paths changed in a commit and the recorded commit time. Only path and
+source metadata are retained, including the audit event serial or Git commit
+ID. Coverage depends on audit rules, source access and retention. The change
+details identify recognized account, sudo, authentication, scheduled job,
+network, storage and mount paths. Audit also recognizes individual crontab
+paths in the local spool. A path identifies the area affected by the operation.
+Its effective settings and the result of any later reload remain unknown.
+
+Supported audit records show individual group membership additions and removals
+alongside user and group creation and deletion. The details preserve the
+reported result, target group when present, and the audit login UID when
+available. Account operations alone leave the incident relationship uncertain.
+
+A supported sequence requires a recorded change, a systemd diagnostic naming
+the exact path and unit, and an ordered failure for that unit in the same
+retained journal boot. This applies to services, timers with schedule-related
+paths, and mount or automount units with mount-related paths. Boot evidence must bracket the historical
+timestamp. **Records** opens the diagnostic and failure reports. Missing
+matches, competing changes and conflicting clock or unit evidence leave
+the link uncertain. Audit and Git data carry no journal boot ID, and the
+association cannot recover historical setting values or establish root cause.
+
+
+**System changes** also shows reported cron dispatches and networkd carrier
+changes when identifiable records are retained in the journal tail. Timer,
+mount and automount observations show systemd unit activity. Open **Records**
+for the original evidence. Cron dispatch leaves completion unknown. Timer
+activation leaves the triggered job unverified. Carrier state leaves IP
+connectivity unverified. Mount-unit activity leaves independent mount state
+unverified.
+
+**System changes** also shows reported Docker and Podman container starts,
+stops, restarts and exits. Podman coverage depends on retained journald
+events. Docker coverage depends on access to the fixed local engine socket
+and its recent event buffer. The view reports missing sources explicitly.
+
+Podman events can be associated with a service failure through a matching
+boot, system unit and invocation. Docker events require a journal record
+from the service containing the same full container ID, a matching failure
+in that invocation and consistent journal timestamps bracketing the engine
+event. Shared runtime services, container names and close timestamps are
+insufficient for a supported link. **Records** opens the retained journal
+evidence. A reported restart leaves completion and service recovery unverified.
+
+
+**System changes** separates recorded kernel, driver and firmware package
+actions from runtime version reports. A kernel image package can be linked
+to a later boot when its exact release matches a retained kernel banner.
+Boot banners from the selected scopes can show a release difference between
+boots. Earlier journal entries provide boot context for the selected period.
+
+Supported runtime reports include the booted Linux release, NVIDIA module
+versions, USB driver registration, loaded iwlwifi firmware and CPU microcode
+revisions. A preceding version report can be linked to a kernel panic,
+NVIDIA Xid or iwlwifi microcode error in the same boot and component. The
+iwlwifi link also requires the same PCI device. **Records** opens the
+evidence. Missing, conflicting or capped version evidence leaves the link
+uncertain. Firmware image loads and package versions describe different
+observations. Generic BIOS and device firmware revisions are outside this
+view unless a supported runtime report identifies them.
+
+
+**System changes** can read historical Netfilter audit operations, retained
+nftables monitor output and UFW block-labelled packet logs. No monitoring or
+tracing is started. A supported rule-to-drop sequence requires the same
+retained monitor stream and boot, plus matching family, table, chain, rule
+handle and expression in a later terminal drop trace. Intervening changes
+and record limits leave the rule attribution uncertain.
+
+SSH linkage requires the numeric TCP endpoints from the same packet trace
+and an exact retained OpenSSH connection. A later SSH timeout must match the
+process and service invocation, or a systemd failure must identify that
+invocation. These events document a sequence and leave the cause of the
+failure unverified. Audit records alone lack packet verdicts, and a UFW
+label alone does not establish the final verdict. **Records** opens the
+retained journal evidence.
+
+
+Open **Network → Port accessibility → Simulate** to compare a local JSON
+rule proposal with the retained nftables snapshot. The results show
+the current and proposed verdict for each named SSH or service flow.
+Open a row for its exact endpoints, decision reason and legacy iptables
+context. See [proposal format and scope](cli-reference.md#offline-firewall-simulation).
+
+
+For a forwarded flow, choose `"path": "forward"` in the proposal. Its
+details show the destination before PREROUTING, the current and proposed
+DNAT targets, outbound route candidates and FORWARD verdicts. The
+simulation applies captured `ip rule` entries to the translated packet
+and shows the matching rule priority, route table and next hop. An explicit egress can override the candidate for the firewall
+check, and the details flag any conflict.
+
+
+Forwarded-flow details also show POSTROUTING source translation and the
+expected reply destination. Set `"return_path": "same-router"` and provide
+the original source address and port to compare conditional reply verdicts.
+The candidate route back to the original client is calculated separately.
+A different reply egress and request ingress are flagged as possible
+asymmetry. Local INPUT flows also show the reply route candidate.
+Unresolved rule selectors, ambiguous next hops and missing snapshots
+can leave the route uncertain. The router and conntrack entry used by a remote reply
+remain assumptions.
+
+Open a flow to see the packet and conntrack marks used at lookup and
+the marks after FORWARD, OUTPUT or POSTROUTING. An accepted local reply
+can get a new route when an OUTPUT `type route` chain changes its
+packet mark. FORWARD and POSTROUTING leave the chosen route in place.
+A conntrack mark saved there may affect the reply if a rule restores
+it to the reply packet before lookup. Unresolved marks and rule order
+are shown in the flow details.
+
+Choose `"path": "output"` for a connection initiated on this host.
+Its details show the initial route, the OUTPUT DNAT target and any
+reroute, and the request leaving after POSTROUTING. For a tracked
+reply, the INPUT tuple shows the backend before reverse DNAT. The
+restored tuple shows the original peer after reverse DNAT. The
+reply verdict is conditional on the supplied connection assumption.
+
+When REDIRECT or DNAT selects a local address, the details show the
+request at local INPUT and the service reply before and after reverse
+translation in POSTROUTING. A local client receives that reply through
+loopback. For PREROUTING REDIRECT, specify the ingress interface so the
+simulator can look for a unique suitable address.
+
+When a loopback request also uses SNAT, the local INPUT tuple includes
+the translated client address and port. The reply details show the
+tuple after reverse SNAT in OUTPUT and, if the request also used
+REDIRECT or DNAT, after reverse destination translation in POSTROUTING.
+The route before OUTPUT and any reroute are shown separately.
+
+For hairpin DNAT, open the flow to compare the published endpoint with
+the backend and see the matching interface or prefix evidence. The
+reply column flags a possible direct reply or uncertain return path.
+Details show the direct-reply tuple when supported and distinguish
+source NAT to a captured router address on the backend link.
+When the proposal includes `backend_routing`, the details show the
+backend lookup and selected next hop separately from the router's
+reverse lookup. The reply column flags direct routes, routes via the
+router and unresolved paths.
+With a backend neighbor snapshot, the detail view shows the ARP or NDP
+entry for the selected device and next hop, including its MAC and
+state. The IP route remains visible when the neighbor evidence changes
+the return-path assessment or leaves it uncertain.
+The router proxy section shows kernel proxy ARP or proxy NDP
+eligibility separately from the backend's observed MAC. When the
+configuration permits a proxy reply and the selected recipient is
+unknown, the return path remains uncertain.
+
+The **direct bridge path** shows the captured bridge, client and backend
+ports, VLANs, and evidence for or against direct switching. The router's
+ARP or NDP table supplies the MAC addresses when the IP and interface
+match a usable entry. The detail view shows the source of each MAC or
+why it could not be determined. The flow's `layer2` field can supply
+independently known MAC addresses. VLAN framing details show the PVID,
+ingress framing and egress tagging on each port. FaultLens can infer
+tagged ingress from a dynamic FDB entry outside the port's PVID. The
+details explain when a native VLAN or asymmetric framing leaves the
+direct path uncertain. You can still specify `layer2.client_tag` and `layer2.backend_tag` as an integer VLAN
+ID or `"untagged"`. A blocked or unresolved direct path can leave the reply
+assessment uncertain. The backend lookup stays visible so you can see
+where the backend would try to send the reply.
+
+
+In **Port accessibility**, a wildcard listener can show an IPv4 / IPv6 INPUT
+comparison when both families have a matching observed process identity,
+protocol and port. The details report captured decisions for both families.
+Incomplete target evidence or incompatible firewall sources leave the result
+uncertain. External accessibility remains unknown.
+
+**Rule order** shows adjacent supported nftables accept/drop rules where the
+earlier rule prevents the later rule from evaluating the same traffic in one
+INPUT or FORWARD chain. The detail includes both original rules. Coverage is
+limited to unconditional rules and literal TCP/UDP destination ports.
+
+
+The Firewall view includes **Firewalld zones**. It shows the running daemon's
+reported default zone, explicit interface assignments and source bindings.
+The local D-Bus reads disable daemon activation and interactive authorization.
+Current zone context leaves kernel-rule ownership and packet verdicts unverified.
+An empty active-zone list means that no explicit bindings were reported.
+
+
+**Firewalld policies** shows runtime inventory, reported active policies,
+ingress and egress zones, priority, fallback target and the policy's
+reported traffic declarations. **Firewalld rich rules** shows the original
+rule and a conditional explanation for supported address, protocol, port,
+service, logging and terminal action clauses. Constructs outside this
+subset are marked unresolved. Named services are expanded using the local
+daemon's runtime definitions, including reported destination and source
+ports, IP protocols, destination bindings and included services. Missing
+definitions, cycles, helper-dependent traffic and conflicting destination
+requirements leave service scope unresolved. Equal-priority rule order and
+the effective kernel verdict remain unverified.
+
+Detail reads cover up to eight policies and eight active or default zones,
+prioritizing active policies and the default zone. Up to sixteen distinct
+referenced service definitions are read across policies and rich rules.
+All reads reuse the local D-Bus restrictions from the zone view.
+
+
+In **Investigate**, open **First check** to see the prioritized explanation and
+its original records. For a service case, **Check after fix** keeps the earlier
+incident open and asks for a later observation period. Start the period after
+your change. The result shows manager start and failure reports for that
+service, current manager state, and any coverage gaps. Repeat the affected
+application operation separately to confirm recovery.

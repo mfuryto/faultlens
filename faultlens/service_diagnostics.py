@@ -112,3 +112,48 @@ def followup_window(record):
     value=record['reference']['realtime_us']
     if type(value) is not int or not 0<=value<=MAX_REALTIME_US: raise ValueError('Invalid service record time')
     return max(0,value-120000000),min(MAX_REALTIME_US,value+120000000)
+
+
+def after_fix(report, baseline):
+    """Compare a retained service incident with an explicitly chosen later observation."""
+    from .investigation import utc
+    from .journal import SERVICE_LIFECYCLE
+
+    unit = baseline['component']
+    scope = report['journal_scope']
+    values = report['status']['properties']
+    current = ('Unavailable' if report['status']['state'] != 'available' else
+               f"{values['ActiveState']}/{values['SubState']} ({values['Result'] or 'result unspecified'})")
+    result = {'Earlier incident': f"{unit} | {utc(baseline['realtime_us'])} | boot {baseline['boot_id']}",
+              'Current manager state': current,
+              'Functional verification': 'Unverified. Repeat the operation that failed and confirm its expected application response.'}
+    since, until = scope.get('since_us'), scope.get('until_us')
+    if (report['unit'] != unit or since is None or until is None or since <= baseline['realtime_us']):
+        return {**result, 'Later journal evidence': 'Unverified. Select a later explicit period for the same service.'}
+    result['Later period (UTC)'] = f'{utc(since)} through {utc(until)}'
+    log = report['journal']
+    events = []
+    for record in report['journal_records']:
+        metadata = record['metadata']
+        if ((metadata['pid'], metadata['uid'], metadata['comm']) != ('1', '0', 'systemd')
+                or record.get('unit_metadata', {}).get('UNIT') != unit):
+            continue
+        kind = SERVICE_LIFECYCLE.get(metadata['message_id'])
+        if kind == 'started' and ('JOB_RESULT' in record.get('rejected_unit_metadata', ())
+                                  or record['unit_metadata'].get('JOB_RESULT', 'done') != 'done'):
+            continue
+        if kind in ('started', 'failed'):
+            events.append((record['reference'], kind))
+    failures = sum(kind == 'failed' for _, kind in events)
+    if failures:
+        assessment = f'The manager reported {failures} failure event(s) for this service in the later period.'
+    elif log['state'] != 'available' or log['record_limit_reached'] or log['unsupported_messages']:
+        assessment = 'Coverage is incomplete. Recurrence remains unverified.'
+    elif not report['journal_records']:
+        assessment = 'No retained service records in the later period. Recurrence remains unverified.'
+    else:
+        assessment = 'No matching manager failure was retained in this period. Journal completeness remains unverified.'
+    result['Later journal evidence'] = assessment
+    result['Start outcome'] = ('The manager reported a successful start in the later period.'
+                               if any(kind == 'started' for _, kind in events) else 'No successful start report retained.')
+    return result
