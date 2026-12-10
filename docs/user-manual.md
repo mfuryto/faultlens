@@ -12,7 +12,7 @@ You can open it as your normal user. FaultLens reads the sources your account
 can access. Journal permissions and the server's recording history determine
 what you can see.
 
-![Investigate in the FaultLens terminal interface, showing a recorded OOM finding from synthetic journal data](previews/investigate-user-manual.png)
+![Investigate in the FaultLens terminal interface, showing a recorded OOM finding from synthetic journal data](previews/investigate-user-manual.svg)
 
 The tabs at the top switch between sections. In the main table, highlight a row
 and press **Enter** to see its explanation or open the suggested action. Use
@@ -61,7 +61,7 @@ agree on the displayed link or order. Other explanations may still fit. A
 inspect the warnings and coverage for the selected period. An unavailable source
 cannot tell you whether the fault occurred.
 
-![First check for a synthetic OOM finding, showing why the service link is uncertain, which evidence is missing, and the next check](previews/first-check-user-manual.png)
+![First check for a synthetic OOM finding, showing why the service link is uncertain, which evidence is missing, and the next check](previews/first-check-user-manual.svg)
 
 ## Follow the symptom
 
