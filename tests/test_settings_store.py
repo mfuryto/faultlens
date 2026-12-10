@@ -32,6 +32,7 @@ class SettingsStoreTests(unittest.TestCase):
         chosen=Settings.administrator_defaults(); chosen.sample_seconds=0.2
         chosen.boot_selector='a'*32; chosen.atop_date='20260101'; chosen.atop_extended=True
         chosen.since_us='100'; chosen.until_us='200'; chosen.sockets=False
+        chosen.sysstat_history=True
         self.store.save(chosen)
         actual,message=SettingsStore(self.base).load(self.defaults)
         self.assertEqual(chosen,actual); self.assertIn('loaded',message)
@@ -119,11 +120,14 @@ class SettingsStoreTests(unittest.TestCase):
     def test_version_one_migration_retains_scope_and_version_two_roundtrip(self):
         previous=asdict(Settings(boot_selector='a'*32,search_events=True,atop_date='20260101',since_us='100',until_us='200'))
         previous.pop('investigation_mode')
+        previous.pop('sysstat_history')
         original=dict(previous)
         self.write(json.dumps({'schema_version':1,'settings':previous}))
         loaded,message=self.store.load(self.defaults)
         self.assertIn('Migrated',message);self.assertEqual('period',loaded.investigation_mode)
-        self.assertEqual(original,{key:value for key,value in asdict(loaded).items() if key!='investigation_mode'})
+        self.assertEqual(original,{key:value for key,value in asdict(loaded).items()
+                                   if key not in {'investigation_mode','sysstat_history'}})
+        self.assertFalse(loaded.sysstat_history)
         self.store.save(loaded)
         self.assertEqual(2,json.loads(self.store.path.read_text())['schema_version'])
         self.assertEqual(loaded,self.store.load(self.defaults)[0])
@@ -134,6 +138,16 @@ class SettingsStoreTests(unittest.TestCase):
         previous['since_us']=''
         self.write(json.dumps({'schema_version':1,'settings':previous}))
         self.assertEqual('before-restart',self.store.load(self.defaults)[0].investigation_mode)
+
+    def test_version_two_preferences_without_sysstat_keep_existing_choices(self):
+        prior = asdict(Settings.administrator_defaults())
+        prior.pop('sysstat_history')
+        prior['boot_count'] = 4
+        self.write(json.dumps({'schema_version': 2, 'settings': prior}))
+        loaded, message = self.store.load(self.defaults)
+        self.assertIn('loaded', message)
+        self.assertEqual(4, loaded.boot_count)
+        self.assertFalse(loaded.sysstat_history)
 
 
 if __name__=='__main__': unittest.main()

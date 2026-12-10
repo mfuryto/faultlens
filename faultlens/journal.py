@@ -46,11 +46,13 @@ BLOCK_DEVICE = re.compile(r'b(?:0|[1-9][0-9]{0,3}):(?:0|[1-9][0-9]{0,6})')
 JOB_RESULT = re.compile(r'[a-z][a-z0-9-]{0,63}')
 
 
-CONTAINER_FIELDS = ('_EXE', 'PODMAN_EVENT', 'PODMAN_TYPE', 'PODMAN_ID', 'PODMAN_NAME', 'CONTAINER_ID_FULL')
+CONTAINER_FIELDS = ('_EXE', 'PODMAN_EVENT', 'PODMAN_TYPE', 'PODMAN_ID', 'PODMAN_NAME',
+                    'CONTAINER_ID_FULL', 'CONTAINER_ID', 'CONTAINER_NAME', 'CONTAINER_PARTIAL_MESSAGE')
 CONTAINER_ACTIONS = ('start', 'stop', 'restart', 'die', 'died')
 CONTAINER_ID = re.compile(r'[0-9a-f]{64}')
 CONTAINER_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 PODMAN_EXECUTABLES = ('/usr/bin/podman', '/bin/podman', '/usr/local/bin/podman')
+DOCKERD_EXECUTABLES = ('/usr/bin/dockerd', '/bin/dockerd', '/usr/sbin/dockerd', '/usr/local/bin/dockerd')
 CRON_EXECUTABLES = ('/usr/sbin/cron', '/usr/sbin/crond', '/sbin/cron', '/sbin/crond')
 NETWORKD_EXECUTABLES = ('/usr/lib/systemd/systemd-networkd', '/lib/systemd/systemd-networkd')
 NFT_EXECUTABLES = ('/usr/sbin/nft', '/usr/bin/nft', '/sbin/nft', '/usr/local/sbin/nft')
@@ -62,11 +64,15 @@ def container_metadata(item):
         value = item.get(key)
         if not isinstance(value, str) or len(value) > 128:
             continue
-        if ((key == '_EXE' and value in (*PODMAN_EXECUTABLES, *NFT_EXECUTABLES))
+        if key == 'CONTAINER_NAME':
+            value = value.removeprefix('/')
+        if ((key == '_EXE' and value in (*PODMAN_EXECUTABLES, *NFT_EXECUTABLES, *DOCKERD_EXECUTABLES))
                 or (key == 'PODMAN_EVENT' and value in CONTAINER_ACTIONS)
                 or (key == 'PODMAN_TYPE' and value == 'container')
                 or (key in {'PODMAN_ID', 'CONTAINER_ID_FULL'} and CONTAINER_ID.fullmatch(value))
-                or (key == 'PODMAN_NAME' and CONTAINER_NAME.fullmatch(value))):
+                or (key == 'CONTAINER_ID' and re.fullmatch(r'[0-9a-f]{12}', value))
+                or (key == 'CONTAINER_PARTIAL_MESSAGE' and value == 'true')
+                or (key in {'PODMAN_NAME', 'CONTAINER_NAME'} and CONTAINER_NAME.fullmatch(value))):
             fields[key] = value
     return tuple(fields.items())
 

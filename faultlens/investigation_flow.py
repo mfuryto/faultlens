@@ -176,11 +176,12 @@ PURPOSES={
     'include_current':'Include current boot in History source selection; first/last retained records are not boot boundaries.',
     'preservation':'Read existing recorder/logging readiness in Health; never changes retention or enables recording.',
     'sockets':'Read numeric current endpoints and permitted reported owners in network context; no reachability probe.',
-    'search_events':'Read bounded kernel/service candidates for the inquiry; no match is not an all-clear.',
+    'search_events':'Read bounded kernel, service and local resolver candidates for the inquiry. Missing reports leave coverage uncertain.',
     'search_ssh':'Read supported SSH password/invalid-user reports; not all key/PAM/MFA or authentication formats.',
     'search_firewall':'Read supported UFW-labelled journal reports; no effective ruleset or final-verdict audit.',
     'atop_date':'Read one existing recording date; no recorder installation, date guessing or verified host/boot identity.',
     'atop_extended':'Read recorded process/network/disk fields; current state does not reconstruct earlier conditions.',
+    'sysstat_history':'Replay existing Sysstat recordings in Investigate and show which historical measurements were retained.',
     'pstore':'Read supported live crash fragments with existing access; boot identity and event time unverified.',
     'pstore_archive':'Read the fixed systemd archive independently of live pstore; available archive does not prove a crash.',
     'since_us':'Inclusive receipt-time start with explicit timezone; log receipt time may differ from event time.',
@@ -199,8 +200,8 @@ def availability(key,snapshots):
         source=inquiry.get('query_coverage',{}).get(query)
         return ('Retained query '+query+': '+source['state']+'; '+str(source['records_retained'])+' records'+('; cap reached' if source['record_limit_reached'] else '')
             if source else 'No retained query state; the option alone does not establish usable evidence.')
-    if key in {'pstore','pstore_archive','atop_date','atop_extended'}:
-        source_key='atop' if key.startswith('atop') else key
+    if key in {'pstore','pstore_archive','atop_date','atop_extended','sysstat_history'}:
+        source_key = {'atop_date': 'atop', 'atop_extended': 'atop', 'sysstat_history': 'sysstat'}.get(key, key)
         state=inquiry.get('optional_sources',{}).get(source_key)
         if state is None:state=inquiry.get(source_key,{}).get('state')
         return 'Retained optional source '+source_key+': '+str(state) if state is not None else 'No optional source state retained; no availability is assumed.'

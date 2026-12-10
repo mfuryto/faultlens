@@ -20,7 +20,7 @@ class SecurityWorkspaceTests(unittest.TestCase):
         self.assertEqual(original,data)
 
     def test_unavailable_and_partial_inquiry_sources_are_not_an_all_clear(self):
-        for failed,expected in (({None},'partial'),({None,'kernel_warnings','systemd_events'},'unavailable')):
+        for failed,expected in (({None},'partial'),({None,'kernel_warnings','systemd_events','resolver_events'},'unavailable')):
             runner=Runner([]);runner.fail=failed
             data=collect(runner,mode='period',since_us=START,until_us=END)
             entries=page_table(3,data,Settings())[1]

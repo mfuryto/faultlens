@@ -35,7 +35,8 @@ def center_for(date):
 
 
 def recording(date, *, changed_workload=False, changed_host=False, broken_context=False,
-              reset=False, current=False, changed_interval=False, no_disk=False, single_process=False):
+              reset=False, current=False, changed_interval=False, no_disk=False, single_process=False,
+              context_tcp_opens=None, incident_tcp_opens=None):
     center = center_for(date)
     period = INTERVAL // 2 if changed_interval else INTERVAL
     context = [center - period * index for index in (3, 2, 1)]
@@ -44,6 +45,11 @@ def recording(date, *, changed_workload=False, changed_host=False, broken_contex
     rows = []
     for timestamp in (*context, center):
         text = extended_sample(timestamp=timestamp, period=period, reset=reset and timestamp == context[-1])
+        tcp_opens = incident_tcp_opens if timestamp == center else context_tcp_opens
+        if tcp_opens is not None:
+            counters = list(range(1, 18))
+            counters[11] = tcp_opens
+            text = text.replace('upper ' + ' '.join(map(str, range(1, 18))), 'upper ' + ' '.join(map(str, counters)))
         if not single_process:
             extra = []
             for line in text.splitlines():
@@ -90,6 +96,27 @@ class DailyRunner(Runner):
 
 
 class WorkloadBaselineTests(unittest.TestCase):
+    def test_rejects_distinct_prior_volume_without_using_the_incident_spike_for_matching(self):
+        with local_zone('UTC'):
+            runner = DailyRunner({PAST_DATES[0]: recording(PAST_DATES[0], context_tcp_opens=600),
+                                  PAST_DATES[1]: recording(PAST_DATES[1], context_tcp_opens=60),
+                                  PAST_DATES[2]: recording(PAST_DATES[2], context_tcp_opens=45)},
+                                 incident_payload=recording(CURRENT_DATE, current=True, context_tcp_opens=50,
+                                                            incident_tcp_opens=1000))
+            data = runner.investigate()
+        baseline = data['investigations'][0]['atop']['multi_day_baseline']
+        different, comparable, smaller, _ = baseline['day_coverage']
+        self.assertEqual('Recorded ingress volume differs', different['state'])
+        self.assertEqual({'incident': 100, 'reference': 1200, 'comparable': False},
+                         different['ingress_comparison']['tcp_passive_opens'])
+        self.assertEqual('Matched', comparable['state'])
+        self.assertEqual({'incident': 100, 'reference': 120, 'comparable': True},
+                         comparable['ingress_comparison']['tcp_passive_opens'])
+        self.assertEqual('Matched', smaller['state'])
+        out = io.StringIO()
+        render(data, out)
+        self.assertIn('TCP passive opens 100 vs 1200 before the interval', ' '.join(out.getvalue().split()))
+
     def test_reads_four_weekdays_and_reports_incident_spike_using_preincident_process_activity(self):
         with local_zone('UTC'):
             runner = DailyRunner()

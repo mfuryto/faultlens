@@ -1,0 +1,10 @@
+[Unit]
+Description=Record Docker IP assignments every two minutes for FaultLens
+
+[Timer]
+OnCalendar=*-*-* *:0/2:00
+AccuracySec=5s
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

@@ -4,6 +4,53 @@ This review covers published FaultLens 1.2.2, GitHub main `3d0235bf4c0e91316332c
 
 The current product explains individual observations and exposes their original evidence. It generally leaves the underlying cause Unknown. It can establish that an OOM kill, failed start job or kernel panic was reported, but it cannot normally explain whether those events belong to one incident, which component failed first, or what evidence would distinguish plausible causes. The immediate work is to repair historical scope and evidence ordering, then build correlation over the existing data before adding readers.
 
+## FaultLens 1.5.0-rc1 closeout
+
+1. Check retained Docker IP attribution with real Docker evidence where possible.
+   Cover IP reuse, conflicting network identities, and missing history. Record
+   which cases use saved fixtures and which use a running engine.
+2. Walk through Investigate for OOM, blocked storage, service restart, firewall,
+   and DNS. Check that the finding, its confidence, and the first useful check
+   are easy to find. Fix concrete defects in these paths and rerun regressions.
+3. Build one reproducible `.deb` candidate. Verify fresh installation and
+   upgrade from 1.4.2 in disposable test environments. Record the package hash,
+   test results, and any gaps that need a field test.
+
+Stop when the candidate and its test results are available. Publication and
+further features are separate decisions.
+
+### Verification for 1.5.0-rc1
+
+- Investigate walkthroughs covered OOM, blocked storage, service restart,
+  a documented firewall change and drop, and a DNS failure. The DNS-only view
+  now offers the first recommended check with its attribution uncertainty.
+- Docker Engine 29.1.3 supplied real endpoint inventory and lifecycle events.
+  Replay attributed a reused IP to the old replica before removal and to its
+  replacement after attachment. Removing retained history made attribution
+  uncertain. Docker's default IPAM rejected overlapping bridge subnets, so
+  the same-IP, separate-network cases were verified with regression fixtures.
+- The source suite ran 1,376 tests with 1,374 passing and two opt-in eBPF cases
+  skipped. The installed checks confirmed that both trace cases are included
+  and report unavailable tracing in the qualification containers.
+- Two independent builds of `faultlens_1.5.0~rc1_all.deb` matched byte for byte.
+  SHA-256 is `4fb393cd78a5fbf576003d33f90f0e4d702fbe5363f45825c0445c23f1f2202c`.
+- Fresh installation and offline upgrade from the published 1.4.2 package
+  passed on Debian 12 and Ubuntu 24.04. Non-root CLI and TUI checks, resource
+  budgets, and preservation of user preferences and files also passed.
+
+## After 1.5.0
+
+1. Validate one real investigation on the operator's server. Check whether the
+   observed fault, confidence, and first action are clear at normal terminal
+   size. For a Docker DNS incident, check whether the retained evidence identifies
+   the replica or clearly explains why it cannot.
+2. Reproduce and fix any issue that gives a wrong attribution, hides uncertainty,
+   or makes a recommended check hard to act on. Add a regression test for each
+   confirmed fix. Preserve existing coverage when recording history is absent.
+3. Build a 1.5.1 candidate only if those checks call for a fix. Stop after recording
+   the verification results. Further sources and correlations require a separate
+   decision tied to a concrete incident that FaultLens cannot explain.
+
 ## Capability inventory
 
 **Verified** means implemented and verified for the stated contract by the cited automated tests. **Insufficiently verified** means a path exists with missing end-to-end or failure-case verification. **Partial** means the wider requested capability is incomplete. **Missing**, **Excluded** and **Unavailable** respectively identify an absent implementation, an intentional product boundary and a conclusion that requires independent evidence.
@@ -332,3 +379,111 @@ The comparison reports
 different services, boots or invocations and incomplete owner evidence. End-to-end
 verification of the original failing operation still requires a check of
 that operation.
+
+### Closing the retained-evidence work
+
+The original sequence is implemented for the retained evidence covered below.
+The earlier sections document the gaps at each release, including proposals
+for capabilities that depend on additional sources.
+
+| Work | Delivered scope |
+| --- | --- |
+| P0 repairs | Incident-aligned Atop replay with partial coverage and monotonic service-log ordering within a boot. |
+| P1 inquiry and hypotheses | Scoped service follow-up, journal deduplication, competing explanations, and bounded OOM, storage, network and service-recovery links. |
+| P2 targeted context | Retained system and firewall change evidence, local firewall impact analysis, and resource comparisons across days, services and invocations. |
+| P3 operator output | Private explicit summary export and an Investigate view that keeps historical evidence separate from checks run now. |
+
+The two installed shared-socket integration cases passed on the operator's
+server with FaultLens 1.4.2. Investigate leads with the HTTP response, supported
+systemd invocation and writer uncertainty, with trace evidence available below.
+
+Multi-day matching now checks recorded host ingress volume when useful TCP or
+UDP counts cover both pre-incident sampling intervals. A difference greater
+than twofold excludes that reference. Missing or low-volume signals leave the
+comparison based on process activity and are visible in the coverage. Ingress
+volume does not measure the application’s requests.
+
+Historical process comparisons keep identical names apart when the recording
+reports different cgroups. They still cannot verify an executable or invocation
+from names and sample-time membership. Recording coverage also reports how much
+of the requested replay window is covered and when its latest usable sample
+ended. Recorder configuration and retention outside the replay window remain
+unknown from these samples.
+
+Investigate can reopen a boot omitted by the interpretation cap. The explicit
+follow-up retains the original period and visible/system journal scope, with
+the omitted partition’s retained records accessible before the new inquiry.
+
+Sysstat is now an opt-in Investigate source through bounded `sadf` replay.
+It reports coverage and recorded CPU, memory, swap, disk, network and pressure
+independently of Atop. The filesystem details offer an explicit current
+SMART/NVMe read for a single native disk. FaultLens checks mount and disk
+identity, honors ATA standby skips, and keeps device reports separate from
+historical storage evidence.
+Ports can compare the captured nftables chains at INPUT, FORWARD and OUTPUT
+for five assumed conntrack states. The view gives the matched rules in order,
+shows how jumps and returns affect the result, and flags unresolved paths.
+Network and Investigate Now with local network context can compare three
+conntrack occupancy reads with the reported entry limit. They flag reads near
+capacity and report missing or changing limits separately from packet loss and
+historical service evidence. Investigate distinguishes retained systemd-resolved
+faults from DNS or name-resolution errors reported by individual services. The
+DNS view uses the same journal scope and keeps correlation to a named local
+stub, the same boot and a bounded preceding interval. An explicit current DNS
+read shows nameservers and NSS order from a stable service main PID or a
+selected workload PID, including a process in a container. The read distinguishes
+that process's network namespace and preserves historical attribution limits.
+Service selection can follow a Docker or Podman workload through a delegated
+cgroup or a running launcher with a corroborated full container ID. Multiple
+containers, mixed namespaces and unattached launchers remain explicit gaps.
+Local Docker and Podman inspection can resolve a named launcher reference
+and corroborates the returned container PID against current process evidence.
+For an exited launcher, the resolver view can use loaded systemd ExecStart
+and its completed interval to verify Compose labels or a generated Quadlet
+container name against the live runtime PID. Replicas, reused containers and
+stale unit metadata remain distinct uncertainties.
+For a Compose replica DNS report, an original journal container ID can select
+the exact matching live replica. The view retains historical identity when
+the live replica has gone or its current start postdates the report.
+The resolver action can discover one active loaded Compose system unit by
+matching the reporting replica’s labels and launcher interval. It reports
+competing units and incomplete discovery separately from the resolver read.
+Nearby retained journal process-group and invocation evidence can identify the
+historical Compose unit for the exact reporting container, even after a restart.
+The resolver view shows that association separately from the current invocation
+and configuration. Conflicting historical records and ambiguous current
+replicas stay uncertain.
+When the failure record names a DNS endpoint and identifies the full container
+ID, Investigate shows that historical endpoint. It also displays retained
+Docker DNS overrides for the exact Compose replica as configuration evidence.
+For Docker's embedded DNS, retained daemon failures can identify upstream
+attempts. A matching full container ID supports replica attribution. A shared
+question and nearby timestamp alone leave the result uncertain, and live
+configuration remains separate.
+When a daemon record lacks a container ID, a retained Docker connection and
+its corroborated IP assignment can distinguish replicas in the current boot.
+Shared addresses, changed endpoints and gaps in the engine buffer remain
+explicit uncertainties.
+An opt-in local recorder now preserves IP observations and their Docker event
+history for replay after replicas are removed or replaced. Earlier boots can
+be replayed when observations and events cover the attempt within that boot.
+A packaged two-minute systemd user timer offers optional periodic recording.
+Investigate reports the current timer state, latest saved observation and
+gaps in the selected archive coverage.
+An optional user service also captures IP observations on live Docker network
+and container lifecycle events. Failed captures and stream interruptions are
+retained as coverage gaps in Investigate.
+On reconnect, retained Docker events can corroborate a still-active or
+previously archived IP assignment. Investigate separates confirmed recovery
+from gaps left by missing events or insufficient IP evidence.
+Saved Docker event slices can extend replay beyond the native engine buffer
+when exact event overlap supports a continuous history in one boot. Disjoint
+slices leave a gap and can still support individual events independently.
+An optional sequenced Docker lifecycle feed in journald adds an independent
+source for Investigate when archived event slices leave gaps.
+The journal feed also captures verified operational IP assignments on
+connections and starts, so replay can work without a local IP archive.
+Broader resolver backends and container-specific firewall interpretation are
+further extensions. Direct
+application volume, historical executable identity and external dependencies
+require evidence beyond the retained measurements.

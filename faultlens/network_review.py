@@ -1,5 +1,6 @@
 """Shared evidence-backed network investigation cards; never an attack verdict."""
 from collections import defaultdict
+from .conntrack_capacity import measurement, read_summary
 
 MAX_CARDS=32
 LIMITS=[
@@ -157,6 +158,14 @@ def detail(value,review):
 def decisions(data):
     from .current_views import Decision
     result=[];review=data.get('network_review')
+    if capacity := data.get('conntrack_capacity'):
+        latest = capacity['samples'][-1]
+        state = 'Review' if capacity['near_limit_reads'] else {'available': 'Measured', 'partial': 'Partial',
+                                                                'unavailable': 'Gap'}[capacity['state']]
+        result.append(Decision('Connection tracking', measurement(latest), state, capacity['assessment'], capacity,
+            {'Recent reads': [row['captured_at']+' | '+measurement(row) for row in capacity['samples']],
+             'Capacity observations': read_summary(capacity), 'Scope': capacity['scope'],
+             'What you can do': [capacity['next_check']]}, 'conntrack_capacity'))
     if review:
         count=sum(row['assessment'] in {'Review','Possible'} for row in review['cards'])
         meaning='Open concrete observations, alternatives and next investigations. Current sources do not inspect authentication/firewall history; use the log inquiry. No cards or a quiet snapshot is not an all-clear.'
@@ -196,6 +205,13 @@ def render(data,out):
     from .presentation import line
     review=data.get('network_review')
     if not review:return
+    if capacity := data.get('conntrack_capacity'):
+        print('\nConnection tracking capacity', file=out)
+        line(out, capacity['assessment']+'. '+measurement(capacity['samples'][-1]))
+        line(out, read_summary(capacity))
+        line(out, capacity['scope'])
+        if capacity['near_limit_reads']:
+            line(out, capacity['next_check'])
     print('\nNetwork investigation — attack and root cause remain Unknown',file=out)
     line(out,'Source coverage: '+', '.join(key+' '+value for key,value in review['sources'].items()))
     if not review['cards']:

@@ -161,14 +161,25 @@ def baseline_detail(baseline):
     if baseline.get('coverage_notes'):
         detail['Service coverage'] = baseline['coverage_notes']
     if baseline.get('day_coverage'):
-        detail['Earlier dates'] = [
-            day['date'] + ' | ' + day['state']
-            + (f" ({day['failed_recording_date']})" if day.get('failed_recording_date', day['date']) != day['date'] else '')
-            + (f" | {day['process_match_percent']}% process-activity match" if day['state'] == 'Matched' else '')
-            for day in baseline['day_coverage']]
+        detail['Earlier dates'] = [baseline_day(day) for day in baseline['day_coverage']]
     if baseline.get('deviations_capped'):
         detail['Display limit'] = 'More than eight deviations were found. The highest priorities are shown.'
     return detail
+
+
+def baseline_day(day):
+    from .workload_baselines import INGRESS_COUNTERS
+
+    parts = [day['date'], day['state']]
+    if day.get('failed_recording_date', day['date']) != day['date']:
+        parts[-1] += f" ({day['failed_recording_date']})"
+    if day['state'] == 'Matched':
+        parts.append(f"{day['process_match_percent']}% process-activity match")
+        if 'ingress_comparison' in day and not day['ingress_comparison']:
+            parts.append('No informative ingress comparison')
+    for field, count in day.get('ingress_comparison', {}).items():
+        parts.append(f"{INGRESS_COUNTERS[field]} {count['incident']} vs {count['reference']} before the interval")
+    return ' | '.join(parts)
 
 
 def recording_view(source):
@@ -186,6 +197,13 @@ def recording_view(source):
         if coverage:
             meaning.append('Reported interval coverage: '+str(len(coverage['possible_gaps']))+' possible gaps, '
                 +str(coverage['overlapping_intervals'])+' overlapping intervals, '+str(coverage['reset_samples'])+' RESET samples.')
+            if replay := coverage.get('replay_window'):
+                covered, requested = replay['covered_seconds'], replay['requested_seconds']
+                if requested > 0:
+                    meaning.append(f'Retained intervals cover {duration(covered)} of {duration(requested)} in the replay window.')
+                latest = replay['latest_usable_sample_s']
+                if latest is not None:
+                    meaning.append('Latest usable sample (UTC): ' + utc_time(latest) + '.')
         else:
             meaning.append('Interval coverage was not established; no continuous history is inferred.')
         if state=='partial':

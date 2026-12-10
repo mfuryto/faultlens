@@ -1,11 +1,13 @@
 """Bounded INPUT-chain assessment, separate from external or whole-path reachability."""
 import ipaddress
 import shlex
+from itertools import groupby
 from .firewall_marks import mark_expression, mark_target, mark_value, run_mark_chains
 from .firewall_rules import network
 from .port_rules import port_values
 
 SCOPE='New tracked TCP SYN / new UDP flow in collected IP/inet INPUT chains; other hooks, NAT, routing and external paths are separate.'
+CONNECTION_STATES = {'new': 8, 'established': 2, 'related': 4, 'invalid': 1, 'untracked': 64}
 
 
 def connection_state(value, state, *, bitmask=False):
@@ -14,11 +16,10 @@ def connection_state(value, state, *, bitmask=False):
         if not isinstance(value,list):return None
     elif isinstance(value,list):return None
     values=value if isinstance(value,list) else [value]
-    known={'invalid':1,'established':2,'related':4,'new':8,'untracked':64}
     if any(type(v) not in {str,int} for v in values):return None
-    states=[known.get(v,int(v) if isinstance(v,str) and v.isdecimal() and len(v)<=3 else v) for v in values]
-    selected={'new':8,'established':2}[state]
-    if any(type(v) is not int or v<0 or v&~79 for v in states):return None
+    states=[CONNECTION_STATES.get(v,int(v) if isinstance(v,str) and v.isdecimal() and len(v)<=3 else v) for v in values]
+    selected=CONNECTION_STATES.get(state)
+    if selected is None or any(type(v) is not int or v<0 or v&~79 for v in states):return None
     if bitmask:
         return any(v&selected for v in states)
     if selected in states:return True
@@ -64,6 +65,86 @@ def nat_target(kind, value, family, current_address, current_port):
     return (kind,str(endpoint),target_port) if endpoint.version==family else None
 
 
+def trace_filter_chains(chains, rules, bases, match, visit):
+    """Trace an exact walk, stopping before anything that could change the walk."""
+    steps = []
+
+    def record(key, action, rule=None, index=None, **context):
+        step = dict(family=key[0], table=key[1], chain=key[2], action=action, **context)
+        if rule is not None:
+            step.update(handle=rule['handle'], rule_index=index)
+        if len(steps) < 32:
+            steps.append(step)
+        else:
+            steps[-1] = {'action': 'trace truncated'}
+
+    def walk(key, active):
+        if key not in chains or key in active or len(active) >= 24:
+            return 'unknown', 'A chain target is missing, cyclic or too deeply nested.'
+        for index, rule in rules.get(key, ()):
+            if not visit():
+                return 'unknown', 'Rule evaluation budget reached.'
+            expressions = (next(iter(item.items())) for item in rule['original']['expr'])
+            for (action, value), predicates in groupby(expressions, key=lambda item: ('match', None) if item[0] == 'match' else item):
+                if action == 'match':
+                    conditions = [body for _, body in predicates]
+                    matches, causes = match({**rule, 'matches': conditions})
+                    if matches is False:
+                        break
+                    if matches is None:
+                        reason = ('A source address or port is required.' if 'source' in causes else
+                                  'A matching interface must be supplied.' if 'interface' in causes else
+                                  'A rule condition cannot be resolved from the supplied packet and snapshot.')
+                        record(key, 'uncertain match', rule, index)
+                        return 'unknown', reason
+                elif action in {'accept', 'drop', 'reject', 'return', 'continue'}:
+                    record(key, action, rule, index)
+                    if action == 'continue':
+                        break
+                    return action, ''
+                elif action in {'jump', 'goto'}:
+                    record(key, action, rule, index, target=value['target'])
+                    target = (*key[:2], value['target'])
+                    if target in chains and chains[target]['hook'] is not None:
+                        return 'unknown', 'A chain rule targets another base chain.'
+                    outcome, reason = walk(target, active | {key})
+                    if action == 'jump' and outcome == 'return':
+                        break
+                    return outcome, reason
+                elif action not in {'counter', 'log', 'comment'}:
+                    record(key, 'unsupported expression', rule, index, expression=action)
+                    return 'unknown', f'The walk depends on nftables {action} evaluation.'
+        if active:
+            record(key, 'implicit return')
+        return 'return', ''
+
+    def result(state, reason):
+        return {'state': state, 'reason': reason, 'steps': steps}
+
+    if any(type(chains[key]['priority']) is not int for key in bases):
+        return result('unresolved', 'A base chain priority could not be interpreted.')
+    priority = lambda key: chains[key]['priority']
+    for level, group in groupby(sorted(bases, key=priority), key=priority):
+        keys = list(group)
+        if len(keys) != 1:
+            return result('unresolved', f'Base chains share priority {level}; their order is unknown.')
+        key = keys[0]
+        record(key, 'enter', priority=level)
+        if chains[key]['original'].get('type') != 'filter':
+            return result('unresolved', 'A NAT or route base chain can affect the packet at this hook.')
+        if chains[key]['hook'] == 'output' and level <= -200:
+            return result('unresolved', 'An OUTPUT chain can run before conntrack has classified the packet.')
+        outcome, reason = walk(key, set())
+        if outcome == 'return':
+            outcome = chains[key]['policy']
+            record(key, 'policy', policy=outcome)
+        if outcome in ('drop', 'reject'):
+            return result('blocked', 'A base chain or a rule it called blocked the packet.')
+        if outcome != 'accept':
+            return result('unresolved', reason or 'A base chain policy is unknown.')
+    return result('allowed', 'All reached filter base chains accepted the packet.')
+
+
 class InputPolicy:
     """Three-valued matches keep unresolved branches; no unknown becomes an allow."""
     def __init__(self,sources,*,max_contexts=128):
@@ -103,8 +184,8 @@ class InputPolicy:
 
     def one(self,name,flow,*,source_address=None,source_port=None,hook='input',
             output_interface=None,translated=None,source_translated=None,masquerade_ip=None,redirect_ip=None,state='new',
-            marks=(None, None), mark_bases=None, nat_only=False):
-        cache_key=(name,*flow,source_address,source_port,hook,output_interface,translated,source_translated,masquerade_ip,redirect_ip,state,marks,mark_bases,nat_only)
+            marks=(None, None), mark_bases=None, nat_only=False, trace_filters=False):
+        cache_key=(name,*flow,source_address,source_port,hook,output_interface,translated,source_translated,masquerade_ip,redirect_ip,state,marks,mark_bases,nat_only,trace_filters)
         if cache_key in self.cache:return self.cache[cache_key]
         if self.contexts>=self.max_contexts or self.remaining<=0:return {'state':'unresolved','reason':'Report evaluation budget reached','outcomes':['unknown'],'references':[]}
         self.contexts+=1
@@ -230,6 +311,16 @@ class InputPolicy:
                 return steps <= 4096 and self.remaining >= 0
             values, status, note = run_mark_chains(chains, rules, mark_bases, marks, match, visit, hook)
             result = {'marks': values, 'mark_status': status, 'reason': note}
+            self.cache[cache_key] = result
+            return result
+        if trace_filters:
+            def visit():
+                nonlocal steps
+                steps += 1
+                self.remaining -= 1
+                return steps <= 4096 and self.remaining >= 0
+
+            result = trace_filter_chains(chains, rules, bases, match, visit)
             self.cache[cache_key] = result
             return result
         def chain(key,active):

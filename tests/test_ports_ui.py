@@ -50,6 +50,19 @@ class PortWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                                  app.screen.entries[1].cells)
                 self.assertEqual(['read'],calls)
 
+                await pilot.press('escape')
+                path.write_text(json.dumps({'flows': [flow()], 'edits': [], 'compare_filter_states': True}))
+                await pilot.click('#ports-simulate')
+                app.screen.query_one('#value', Input).value = str(path)
+                await pilot.press('enter')
+                await self.ready(pilot, lambda: isinstance(app.screen, SourceDialog))
+                self.assertIn('Established', app.screen.columns)
+                self.assertEqual(('SSH', 'INPUT', *('Allowed',) * 5), app.screen.entries[0].cells)
+                await pilot.press('enter')
+                self.assertIn('established allowed', app.screen.entry.detail['INPUT by conntrack state'])
+                self.assertIn('example/input #1 accept', app.screen.entry.detail['established chain path'])
+                self.assertEqual(['read'], calls)
+
     async def test_port_list_reports_actual_input_decisions_with_external_scope_separate(self):
         from tests.test_input_policy import runner,match
         data=collect(runner([[match('dport',22),{'accept':None}]]))

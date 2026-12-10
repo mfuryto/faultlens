@@ -20,7 +20,7 @@ class ReleaseBundleTests(unittest.TestCase):
             (root/folder).mkdir(parents=True)
         (root/'faultlens/__init__.py').write_text('__version__ = "1.0.0"\n')
         (root/'packaging/debian/application-files.txt').write_text('faultlens/__init__.py\n')
-        for name in ('control','faultlens','README.Debian','changelog'):
+        for name in ('control','faultlens','README.Debian','changelog',*build_deb.RECORDER_UNITS):
             shutil.copyfile(build_deb.ROOT/'packaging/debian'/name,root/'packaging/debian'/name)
         shutil.copyfile(build_deb.ROOT/'scripts/build_deb.py',root/'scripts/build_deb.py')
         for name in ('LICENSE','NOTICE','README.md','docs/third-party.md'):

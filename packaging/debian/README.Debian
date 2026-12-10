@@ -15,7 +15,21 @@ frontend and its private pure-Python dependencies. No virtual environment or pip
 setup is needed on the server. Private libraries are updated by rebuilding and
 upgrading Faultlens, not by installing distribution Textual packages.
 
-No Faultlens daemon, recording service, log policy or extra permission is installed.
+The package includes an optional systemd user timer for Docker IP observations.
+It starts recording only after explicit activation by an account with Docker access.
+
+    systemctl --user enable --now faultlens-docker-network.timer
+
+The event watcher can run alongside the timer.
+
+    systemctl --user enable --now faultlens-docker-network-watch.service
+
+An independent system journal feed is available for lifecycle events and IP assignments.
+
+    systemctl --user enable --now faultlens-docker-event-journal.service
+
+Investigate reads that account's archive and shows recorder status and recording gaps.
+Package installation leaves activation, log policy and Docker access to administrators.
 Optional tools such as Atop require a separate administrator decision. Existing
 permissions and retained evidence determine which diagnostics are available.
 

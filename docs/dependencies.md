@@ -26,6 +26,7 @@ Run with existing access; unavailable evidence does not trigger privilege escala
 | atop | diagnose --atop-date | Optional replay tool; recordings must already exist; Faultlens does not install or enable a recorder |
 | git | Investigate etckeeper path history | Optional local object-history reader; requires an existing Git-backed etckeeper repository and readable metadata |
 | docker | Investigate container event history | Optional read of the recent event buffer through the existing local engine socket. Podman history uses the journal and needs no Podman command. |
+| curl | Investigate current container resolver context | Optional metadata read through the default local Docker or Podman Unix socket. Existing access is required. |
 | free, df | scripts/validate_local.py | Optional comparison tools; ordinary status reads procfs/statvfs directly |
 
 On typical Debian/Ubuntu systems, the systemd tools are provided by the systemd

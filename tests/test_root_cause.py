@@ -79,7 +79,7 @@ class RootCauseOverviewTests(unittest.TestCase):
     def test_healthy_and_unavailable_evidence_do_not_create_hypotheses(self):
         for runner in (OverviewRunner([]),Runner([])):
             if type(runner) is Runner:
-                runner.fail={None,'kernel_warnings','systemd_events'}
+                runner.fail={None,'kernel_warnings','systemd_events','resolver_events'}
             report=collect(runner,mode='period',since_us=START,until_us=END)
             overview=report['root_cause_overview']
             self.assertEqual('insufficient_evidence',overview['state'])

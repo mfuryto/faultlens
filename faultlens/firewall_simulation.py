@@ -9,7 +9,7 @@ from .firewall_rules import nft
 from .firewall_routing import route_candidate
 from .journal import bounded_structure, reject_constant, unique_object
 from .linux import LinuxSources
-from .port_policy import InputPolicy
+from .port_policy import CONNECTION_STATES, InputPolicy
 
 MAX_BYTES = 32768
 MAX_EDITS = 24
@@ -20,6 +20,9 @@ SRC_NAT_PRIORITY = 100
 LABEL = re.compile(r'[A-Za-z0-9_. -]{1,64}')
 INTERFACE = re.compile(r'[A-Za-z0-9_.:-]{1,15}')
 SCOPE = 'New TCP or UDP flows at INPUT, forwarded flows, and locally initiated flows through OUTPUT and POSTROUTING, with optional tracked replies.'
+FILTER_SCOPE = ('Assumed conntrack states for the supplied packet at the selected nftables hook. '
+                'Use the addresses, ports and interfaces as seen at that hook. '
+                'Actual sessions and the rest of the network path are unverified.')
 LIMITS = [
     'The proposal exists only in memory. No firewall command applies it and no test packet is sent.',
     'INPUT cases supply the tuple at that hook. FORWARD cases supply the original tuple and use local route snapshots after address translation.',
@@ -147,7 +150,8 @@ def normalize_backend_routing(value, family):
 
 
 def normalize_rule(value, family):
-    shape(value, ('verdict', 'protocol', 'port'), ('source', 'destination', 'source_port', 'interface', 'egress_interface', 'to', 'mark'))
+    shape(value, ('verdict', 'protocol', 'port'),
+          ('source', 'destination', 'source_port', 'interface', 'egress_interface', 'to', 'mark', 'states'))
     verdict = value['verdict']
     marking = verdict in ('set_mark', 'set_ct_mark')
     if marking != ('mark' in value):
@@ -200,8 +204,16 @@ def normalize_rule(value, family):
         operand = references[mark] if isinstance(mark, str) and mark in references else literal_mark(mark)
         key = 'meta' if verdict == 'set_mark' else 'ct'
         action = {'mangle': {'key': {key: {'key': 'mark'}}, 'value': operand}}
-    expressions.extend([match({'payload': {'protocol': transport, 'field': 'dport'}},
-                              integer(value['port'], 65535)), action])
+    expressions.append(match({'payload': {'protocol': transport, 'field': 'dport'}}, integer(value['port'], 65535)))
+    if 'states' in value:
+        states = value['states']
+        if (verdict not in ('accept', 'drop', 'reject') or not isinstance(states, list)
+                or not 1 <= len(states) <= len(CONNECTION_STATES)
+                or any(not isinstance(state, str) or state not in CONNECTION_STATES for state in states)
+                or len(set(states)) != len(states)):
+            raise ValueError('Use distinct conntrack states on a filter verdict.')
+        expressions.append({'match': {'op': 'in', 'left': {'ct': {'key': 'state'}}, 'right': {'set': states}}})
+    expressions.append(action)
     return expressions
 
 
@@ -1078,21 +1090,63 @@ def local_output(engine, source, sources, flow, egress_addresses, local_addresse
     return result
 
 
+def filter_state_walk(engine, source, flow, state):
+    hook = flow['path']
+    gap = conservative_nft(source, flow['family'], hook, established_input=True)
+    if gap:
+        return {'verdict': 'Unknown', 'reason': gap, 'steps': []}
+    ingress = (flow['interface'],) if flow['interface'] and hook != 'output' else None
+    egress = (flow['egress_interface'],) if flow['egress_interface'] else None
+    packet = (flow['family'], flow['protocol'], flow['port'], flow['destination'], ingress)
+    try:
+        answer = engine.one('nftables', packet, source_address=flow['source'], source_port=flow['source_port'],
+                            hook=hook, output_interface=egress, marks=(flow['mark'], None), state=state,
+                            trace_filters=True)
+    except (ValueError, KeyError, TypeError, IndexError, RecursionError):
+        return {'verdict': 'Unknown', 'reason': 'Unsupported policy structure.', 'steps': []}
+    labels = {'allowed': 'Allowed', 'blocked': 'Blocked', 'unfiltered': f'No {hook.upper()} chains'}
+    return {'verdict': labels.get(answer['state'], 'Unknown'), 'reason': answer['reason'],
+            'steps': answer.get('steps', [])}
+
+
 def simulate(report, proposal):
-    shape(proposal, ('flows', 'edits'))
+    shape(proposal, ('flows', 'edits'), ('compare_filter_states',))
     flows, edits = proposal['flows'], proposal['edits']
+    compare_states = proposal.get('compare_filter_states', False)
+    if type(compare_states) is not bool:
+        raise ValueError('compare_filter_states must be true or false.')
     if not isinstance(flows, list) or not 1 <= len(flows) <= MAX_FLOWS:
         raise ValueError('A proposal requires one to 24 flows.')
-    if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_EDITS:
-        raise ValueError('A proposal requires one to 24 rule edits.')
+    if not isinstance(edits, list) or len(edits) > MAX_EDITS or not (edits or compare_states):
+        raise ValueError('Use one to 24 rule edits, or enable filter state comparison to inspect the current rules.')
     flows = [normalize_flow(flow) for flow in flows]
     edits = [normalize_edit(edit) for edit in edits]
     sources = report['sources']
     baseline = sources['nftables']
-    proposed = edits_on_copy(baseline, edits) if baseline['state'] == 'available' else baseline
+    proposed = edits_on_copy(baseline, edits) if edits and baseline['state'] == 'available' else baseline
+    results = []
+    result = {'command': 'ports simulation', 'scope': SCOPE if edits else FILTER_SCOPE,
+              'snapshot_time': report.get('collected_at'), 'proposal_applied': False, 'external_access': 'Unknown',
+              'edits': edits, 'results': results, 'limitations': list(LIMITS) if edits else []}
+    state_comparisons = []
+    if compare_states:
+        if edits:
+            result['limitations'].append(FILTER_SCOPE)
+        context_limit = MAX_FLOWS * len(CONNECTION_STATES)
+        current_filters = InputPolicy(sources, max_contexts=context_limit)
+        proposed_filters = InputPolicy({**sources, 'nftables': proposed}, max_contexts=context_limit)
+        for flow in flows:
+            comparisons = {}
+            for state in CONNECTION_STATES:
+                current = filter_state_walk(current_filters, baseline, flow, state)
+                suggested = filter_state_walk(proposed_filters, proposed, flow, state) if edits else current
+                comparisons[state] = {'current': current, 'proposed': suggested}
+            state_comparisons.append(comparisons)
+        if not edits:
+            results.extend({'flow': flow, 'filter_states': states} for flow, states in zip(flows, state_comparisons))
+            return result
     original_engine = InputPolicy(sources, max_contexts=MAX_CONTEXTS)
     proposed_engine = InputPolicy({**sources, 'nftables': proposed}, max_contexts=MAX_CONTEXTS)
-    results = []
     local_addresses,egress_addresses=set(),{}
     for row in (sources['addresses'].get('data') or {}).get('rows',()):
         for item in row.get('addr_info',()):
@@ -1104,7 +1158,7 @@ def simulate(report, proposal):
                     and not {'tentative','dadfailed','deprecated'} & states
                     and not any(item.get(flag) for flag in ('tentative','dadfailed','deprecated'))):
                 egress_addresses.setdefault((row['ifname'],endpoint.version),set()).add(str(endpoint))
-    for flow in flows:
+    for index, flow in enumerate(flows):
         hook=flow['path'].upper()
         if flow['path']=='forward':
             before=forward(original_engine,baseline,flow,local_addresses,egress_addresses,sources)
@@ -1166,9 +1220,9 @@ def simulate(report, proposal):
             impact = f'Same nftables {hook} verdict'
         results.append({'flow': flow, 'before': before, 'after': after, 'impact': impact,
                         'legacy_input': independent,
+                        **({'filter_states': state_comparisons[index]} if compare_states else {}),
                         **({'local_reply_route': after['local_reply']['route']} if hook=='INPUT' else {})})
-    return {'command': 'ports simulation', 'scope': SCOPE, 'snapshot_time': report.get('collected_at'),
-            'proposal_applied': False, 'external_access': 'Unknown', 'edits': edits, 'results': results, 'limitations': list(LIMITS)}
+    return result
 
 
 def route_detail(route):
@@ -1345,6 +1399,46 @@ def add_local_output_detail(detail, label, result):
     add_mark_trace(detail, f'{label} reply', reply)
 
 
+def filter_step(step):
+    action = step['action']
+    if action == 'trace truncated':
+        return '... more steps'
+    chain = f"{step['family']} {step['table']}/{step['chain']}"
+    if step.get('handle') is not None:
+        chain += f" #{step['handle']}"
+    elif step.get('rule_index') is not None:
+        chain += f" (snapshot rule {step['rule_index'] + 1})"
+    if action == 'enter':
+        return f"{chain} (priority {step['priority']})"
+    argument = step.get('target') or step.get('policy') or step.get('expression')
+    return f'{chain} {action}' + (f' {argument}' if argument else '')
+
+
+def filter_state_summary(states):
+    outcomes = []
+    for state, comparison in states.items():
+        before, after = (comparison[key]['verdict'] for key in ('current', 'proposed'))
+        outcomes.append(f'{state} {before.lower()}' + (f' -> {after.lower()}' if before != after else ''))
+    return ', '.join(outcomes)
+
+
+def filter_state_detail(row):
+    states, flow = row['filter_states'], row['flow']
+    source = f"[{flow['source']}]:{flow['source_port'] or '?'}" if flow['source'] else 'Unspecified'
+    detail = {f"{flow['path'].upper()} by conntrack state": filter_state_summary(states),
+              'Packet at hook': f"{source} -> [{flow['destination']}]:{flow['port']} / {flow['protocol'].upper()}",
+              'State comparison scope': FILTER_SCOPE}
+    for state, comparison in states.items():
+        current, proposed = (comparison[key] for key in ('current', 'proposed'))
+        views = [('Current', current), ('Proposed', proposed)] if current != proposed else [('', current)]
+        for label, view in views:
+            heading = f'{label} {state}'.strip()
+            detail[heading] = f"{view['verdict']}. {view['reason']}"
+            if view['steps']:
+                detail[heading + ' chain path'] = ' -> '.join(filter_step(step) for step in view['steps'])
+    return detail
+
+
 def flow_detail(row):
     flow = row['flow']
     hook=flow['path'].upper()
@@ -1357,6 +1451,8 @@ def flow_detail(row):
             f'Proposed {proposed_path}': row['after']['verdict']+' · '+row['after']['reason'],
             'Effect on this flow': row['impact'],
             'Independent legacy policy': row['legacy_input']['verdict']+' · '+row['legacy_input']['reason']}
+    if 'filter_states' in row:
+        detail.update(filter_state_detail(row))
     if flow['path']=='input':
         before, after = (row[key]['local_reply'] for key in ('before', 'after'))
         if (before['route'] == after['route'] and
@@ -1408,6 +1504,13 @@ def flow_detail(row):
 def render(result, out):
     from .presentation import line
 
+    if result.get('edits') == []:
+        print('FaultLens · Firewall filter states', file=out)
+        for row in result['results']:
+            line(out, row['flow']['name'])
+            for label, value in filter_state_detail(row).items():
+                line(out, label+' | '+value, '  ')
+        return
     print('FaultLens · Firewall simulation', file=out)
     line(out, result['scope'])
     for row in result['results']:
@@ -1421,7 +1524,17 @@ def render(result, out):
 def table(result):
     from .workspace import Entry
 
+    if result.get('edits') == []:
+        columns = ('Flow', 'Hook', *(state.title() for state in CONNECTION_STATES))
+        rows = []
+        for row in result['results']:
+            flow, states = row['flow'], row['filter_states']
+            cells = (flow['name'], flow['path'].upper(), *(view['current']['verdict'] for view in states.values()))
+            rows.append(Entry(cells, row, filter_state_detail(row)))
+        return 'Firewall filter states', columns, rows
+
     show_replies=any(row['flow']['path'] in ('forward', 'output') for row in result['results'])
+    show_states = any('filter_states' in row for row in result['results'])
     columns=('Flow','Current verdict','Proposed verdict','Effect')
     rows=[]
     for row in result['results']:
@@ -1443,10 +1556,18 @@ def table(result):
                     hint += ' (IP route)'
                 reply_summary = reply_summary + ' · ' + hint if reply_summary else hint
             cells+=(reply_summary,)
+        if show_states:
+            states = row['filter_states']
+            changes = sum(view['current']['verdict'] != view['proposed']['verdict'] for view in states.values())
+            uncertain = sum(any(side['verdict'] == 'Unknown' for side in view.values()) for view in states.values())
+            cells += (f'{changes} changed · {uncertain} uncertain',)
         rows.append(Entry(cells,row,flow_detail(row)))
     coverage=('Scope and limits','','','Open')
     if show_replies:
         columns+=('Reply model',)
         coverage+=('',)
+    if show_states:
+        columns += ('Conntrack states',)
+        coverage += ('',)
     rows.append(Entry(coverage,result,{'Scope':result['scope'],'Evidence limits':result['limitations']}))
     return 'Firewall simulation',columns,rows

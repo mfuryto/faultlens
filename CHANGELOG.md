@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.0
+
+- Investigate checks historical workload and service resources, service recovery,
+  and DNS evidence, including the resolver and Docker Compose replica where the
+  retained evidence supports attribution.
+- Optional Docker recording preserves IP assignments and reports history gaps.
+  Investigate checks network and endpoint identities when an IP is reused.
+- DNS-only findings now show the first recommended check and its uncertainty
+  directly in the Investigate workspace.
+
 ## 1.4.2
 
 - Recognize the normal `bpftrace` shutdown output after a complete HTTP

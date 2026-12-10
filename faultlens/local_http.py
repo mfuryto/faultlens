@@ -19,6 +19,14 @@ STATUS = re.compile(rb'HTTP/1\.[01] ([1-5][0-9]{2})(?: [\t\x20-\x7e\x80-\xff]*)?
 HEADER = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+:[\t\x20-\x7e\x80-\xff]*\Z")
 LIMIT = ('This check covers the local socket at the time shown. Upstream applications, response body, historical '
          'availability and the original application operation remain unverified.')
+NO_RESPONSE_REASONS = {
+    'timeout': 'The check timed out.',
+    'unavailable': 'The local connection could not complete.',
+    'denied': 'Local socket access was denied.',
+    'refused': 'The local endpoint refused the connection.',
+    'invalid_response': 'No usable final HTTP response was received.',
+    'header_limit': 'Response headers exceeded the check limit.',
+}
 
 
 @dataclass(frozen=True)
@@ -163,6 +171,41 @@ async def check(url, *, kernel_trace=False):
             'checked_at_us': checked_at_us or time.time_ns() // 1000}
 
 
+def summary(result, target=None):
+    """Lead with the live HTTP outcome and the strength of its attribution."""
+    from .http_identity import compare
+
+    status = result['status']
+    if status is None:
+        return {
+            'HTTP response': 'No usable response',
+            'Systemd invocation': 'Unverified',
+            'Writer and uncertainty': NO_RESPONSE_REASONS[result['state']],
+        }
+    category = {1: 'protocol upgrade', 2: 'success', 3: 'redirect', 4: 'client error', 5: 'server error'}
+    observed = result.get('identity') or {}
+    invocation = observed.get('invocation_id') if observed.get('manager_confirmed') else None
+    invocation_text = 'Unverified'
+    writer = observed.get('sender_pid')
+    uncertainty = f'Writer confirmed (PID {writer}).' if writer else 'Response writer unverified.'
+    if invocation:
+        source = 'verified writer' if writer else 'socket ownership'
+        invocation_text = f"{observed['unit']} / {invocation} ({source})"
+        if target and target.get('unit'):
+            relation = compare(observed, target).partition(' | ')[0]
+            if relation == 'Different service':
+                uncertainty += ' The selected service’s response is unverified.'
+            elif relation == 'Same service' and target.get('invocation_id'):
+                uncertainty += ' Link to the selected invocation is unverified.'
+            if relation != 'Same service':
+                invocation_text += f' · {relation}'
+    return {
+        'HTTP response': f'Endpoint answered · HTTP {status} ({category[status // 100]})',
+        'Systemd invocation': invocation_text,
+        'Writer and uncertainty': uncertainty,
+    }
+
+
 def detail(result, target=None):
     from .http_identity import compare
     from .investigation import utc
@@ -180,14 +223,7 @@ def detail(result, target=None):
         else:
             outcome = 'Endpoint offered a protocol upgrade. Application health is unverified.'
     else:
-        outcome = {
-            'timeout': 'The check timed out. Application health is unverified.',
-            'unavailable': 'The local connection could not complete. Application health is unverified.',
-            'denied': 'Local socket access was denied. Application health is unverified.',
-            'refused': 'The local endpoint refused the connection. Application health is unverified.',
-            'invalid_response': 'No usable final HTTP response was received. Application health is unverified.',
-            'header_limit': 'Response headers exceeded the check limit. Application health is unverified.',
-        }[result['state']]
+        outcome = NO_RESPONSE_REASONS[result['state']] + ' Application health is unverified.'
     view = {'HTTP result': f'HTTP {status} | {outcome}' if status is not None else outcome}
     observed = result.get('identity')
     if observed:

@@ -1,0 +1,14 @@
+[Unit]
+Description=Preserve Docker lifecycle events in the system journal for FaultLens
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/faultlens journal-docker-events
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

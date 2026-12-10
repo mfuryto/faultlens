@@ -98,6 +98,26 @@ def page_table(page,data,settings):
 
 
 def source_table(entry,data):
+    if entry.kind == 'sysstat':
+        from .recording_presentation import utc_time
+        from .sysstat_history import detail, sample_detail
+
+        source = entry.original
+        rows = [Entry(('Coverage and limits', '—', source['reason']), source, detail(source))]
+        rows.extend(Entry((utc_time(row['timestamp_s']), str(row['interval_s']) + ' s',
+                           ', '.join(row['measurements'])), row, sample_detail(row))
+                    for row in source['samples'])
+        return 'Sysstat history', ('Interval end (UTC)', 'Duration', 'Recorded measurements'), rows
+    if entry.kind == 'omitted_boots':
+        by_boot = {}
+        for query, partitions in entry.original.items():
+            for boot, retained in partitions.items():
+                by_boot.setdefault(boot, {})[query] = retained
+        return 'Boots outside the interpretation limit', ('Boot ID', 'Retained sources', 'Next step'), [
+            Entry((boot, ', '.join(sources), 'Open boot and original evidence'), sources,
+                  {'Boot ID': boot, 'Retained sources': list(sources)}, 'omitted_boot', context=data,
+                  navigation={'boot_id': boot})
+            for boot, sources in sorted(by_boot.items())]
     if entry.kind=='firewall_simulation':
         from .firewall_simulation import table
         return table(entry.original)
@@ -159,6 +179,11 @@ def source_table(entry,data):
         from .network_review import detail
         return 'Network observations — attack and cause remain Unknown',('Observation','Assessment','Actual evidence','Next step'),[
             Entry((row['title'],row['assessment'],row['observation'],'Enter explains / opens related evidence'),row,detail(row,source),'network_issue') for row in source['cards']]
+    if entry.kind == 'dns_investigation':
+        from .dns_investigation import detail
+        return 'DNS and local resolver', ('Service', 'Reported symptom', 'Assessment', 'Name'), [
+            Entry((case['unit'], case['symptom'], case['assessment'], case['name'] or 'Unknown'),
+                  case, detail(case), 'dns_case') for case in source['cases']]
     if entry.kind=='network_context':
         from .network_context import source_view as network_source_view
         labels={'addresses':'Addresses and link flags','routes4':'IPv4 route entries','routes6':'IPv6 route entries','owners':'Reported socket owners'}
@@ -440,6 +465,11 @@ def workflow_entries(data,settings,*,actions=True,expanded=False):
         rows.append(Entry(('First check', candidate['assessment'], case['component'] or case['event'],
                            candidate['next_step']), candidate, hypothesis_detail(case, candidate),
                           'root_cause_hypothesis', context=data, navigation={'case': case}))
+    elif dns_cases := data.get('dns_investigation', {}).get('cases'):
+        case = dns_cases[0]
+        rows.append(Entry(('First check', case['assessment'], case['unit'], case['first_check']), case,
+                          {'Next check': case['first_check'], 'Why': case['reason'], 'Uncertainty': case['uncertainty']},
+                          context=data))
     if 'root_cause_overview' in data:
         overview=data['root_cause_overview']
         count=len(overview['cases'])
@@ -452,6 +482,31 @@ def workflow_entries(data,settings,*,actions=True,expanded=False):
         rows.append(Entry(('System changes',f'{count} retained' if count else 'No changes retained',
                           'Package, service, configuration and container history','Review changes and incident links'),
                           changes,kind='system_changes',context=data))
+    if recording := data.get('docker_network_recording'):
+        from .docker_recording_status import detail as recording_detail
+
+        detail = recording_detail(recording)
+        gaps = recording['gap_count']
+        if recording['observations_in_window'] is None:
+            coverage = 'No selected recording span'
+        else:
+            coverage = ('1 recording gap' if gaps == 1 else f'{gaps} recording gaps') if gaps else 'No recording gap flagged'
+        if event_gaps := recording.get('watcher', {}).get('issue_count'):
+            coverage = f'{gaps} cadence gaps | {event_gaps} event gaps'
+        state = recording['timer']['state']
+        if recording.get('watcher', {}).get('state') == 'Active':
+            state = 'Timer and watcher active' if state == 'Active' else 'Event watcher active'
+        rows.append(Entry(('Docker IP recording', state,
+                           f"{detail['Latest saved observation']} | {coverage}", 'Open archive coverage'),
+                          recording, detail, context=data))
+    if dns := data.get('dns_investigation'):
+        assessed = dns['cases']
+        first = next(iter(assessed), None)
+        rows.append(Entry(('DNS and local resolver', first['assessment'] if first else 'Unknown',
+                           f"{dns['matching_cases']} retained reports" if first else 'No supported failure retained',
+                           'Review DNS evidence and coverage'), dns,
+                          {'Scope': dns['scope'], 'Coverage': dns['coverage'], 'Partial evidence': dns['partial']},
+                          'dns_investigation', context=data))
     measured=[]
     detail_start = len(rows)
     for name,source in data['current'].items():
@@ -475,10 +530,13 @@ def workflow_entries(data,settings,*,actions=True,expanded=False):
         rows.append(Entry(('More evidence for this source',child['state'],str(child['records_examined'])+' retained tail records',
                           'Enter for all groups, source coverage and boot-local chronology'),child,None,'scope_details',child))
     rows.extend(measured)
+    if source := data.get('sysstat'):
+        rows.append(Entry(('Sysstat history', source['state'].capitalize(), source['reason'],
+                           'Open intervals, measurements and coverage'), source, kind='sysstat'))
     if data.get('uninterpreted_records'):
         rows.append(Entry(('Uninterpreted retained records',str(data['omitted_boot_scopes'])+' additional boot identities',
-            'Interpretation cap reached','Open raw originals; no fault assessment for these partitions'),
-            data['uninterpreted_records'],None,'raw'))
+            'Interpretation cap reached','Choose a boot to investigate within the same period'),
+            data['uninterpreted_records'],None,'omitted_boots',context=data))
     for name,source in data['query_coverage'].items():
         rows.append(Entry(('Source coverage: '+name,source['state'].capitalize(),str(source['records_retained'])+' retained records',
             'Limit reached; evidence incomplete' if source['record_limit_reached'] else source['parse_state']),source,
@@ -492,7 +550,7 @@ def workflow_entries(data,settings,*,actions=True,expanded=False):
     all_details = rows[detail_start:]
     important = [row for row in all_details if row.kind == 'finding'
                  or row.cells[2] in ('Current snapshot: Critical', 'Current snapshot: Review')]
-    recordings = [row for row in all_details if row.kind in {'atop', 'historical_baseline'}]
+    recordings = [row for row in all_details if row.kind in {'atop', 'historical_baseline', 'sysstat'}]
     visible = rows[:detail_start] + important[:4] + recordings
     visible.append(Entry(('All evidence and coverage', 'Open details',
                           'Findings, timeline, measurements and source limits', 'Enter opens all retained evidence'),

@@ -97,8 +97,12 @@ class PartitionRunner:
 
 def collect(runner=None,*,sources=None,mode='now',boot_id=None,boot_index=None,since_us=None,until_us=None,
             system_journal=False,search_events=True,search_ssh=False,search_firewall=False,
-            sample_seconds=.1,sockets=False,network_context=False,atop_date=None,atop_extended=False,
-            pstore=False,pstore_archive=False,pstore_collector=None,pstore_archive_collector=None,clock=time.time):
+            sample_seconds=.1,sockets=False,network_context=False,atop_date=None,atop_extended=False,sysstat_history=False,
+            pstore=False,pstore_archive=False,pstore_collector=None,pstore_archive_collector=None,clock=time.time,
+            resolver_target=None):
+    if resolver_target is not None:
+        from .resolver_context import selector
+        selector(resolver_target)
     if type(sample_seconds) not in {int,float} or not math.isfinite(sample_seconds) or not .05<=sample_seconds<=1: raise ValueError('Invalid sample duration')
     if mode not in MODES: raise ValueError('Unknown investigation mode')
     validate_window(since_us,until_us)
@@ -106,7 +110,8 @@ def collect(runner=None,*,sources=None,mode='now',boot_id=None,boot_index=None,s
     if boot_index is not None and (type(boot_index) is not int or not -128<=boot_index<=0): raise ValueError('Invalid boot index')
     if mode=='before-restart' and boot_index==0: raise ValueError('Before-restart mode requires a previous boot')
     if boot_id is not None and boot_index is not None: raise ValueError('Conflicting boot filters')
-    if any(type(v) is not bool for v in (system_journal,search_events,search_ssh,search_firewall,sockets,network_context,atop_extended,pstore,pstore_archive)):
+    if any(type(v) is not bool for v in (system_journal,search_events,search_ssh,search_firewall,sockets,
+                                         network_context,atop_extended,sysstat_history,pstore,pstore_archive)):
         raise ValueError('Invalid investigation option')
     if atop_extended and not atop_date: raise ValueError('Recording date required')
     if network_context and mode!='now':raise ValueError('Current network context requires now mode')
@@ -147,8 +152,12 @@ def collect(runner=None,*,sources=None,mode='now',boot_id=None,boot_index=None,s
             boot_id=selected['boot_id'];data['boot_filter'].update(resolved=boot_id,resolved_index=selected['index'])
         else:
             data['limitations'].append('The requested previous boot/filter could not be resolved; no wider fallback query was run.')
+    from .docker_network_archive import load as load_docker_archive
+    from .docker_recording_status import collect as docker_recording_status
+
+    archived = load_docker_archive()
     if data['selection_state']!='unavailable':
-        queries=['tail']+(['kernel_warnings','systemd_events'] if search_events else [])
+        queries=['tail']+(['kernel_warnings','systemd_events','resolver_events'] if search_events else [])
         if search_ssh: queries.append('ssh_events')
         if search_firewall: queries.append('firewall_events')
         captured={}
@@ -188,9 +197,44 @@ def collect(runner=None,*,sources=None,mode='now',boot_id=None,boot_index=None,s
                     data['query_coverage'][query].update(state='partial',parse_state='source_validation_incomplete')
         states=[row['state']=='available' for row in data['query_coverage'].values()]
         data['state']='available' if all(states) and not data['scope_limit_reached'] else 'partial' if any(row['state'] in {'available','partial'} for row in data['query_coverage'].values()) else 'unavailable'
+        from .dns_investigation import build as dns_investigation
+        from .docker_dns import attach as attach_docker_dns, eligible as docker_dns_case
+        data['dns_investigation'] = dns = dns_investigation(data, captured.get('resolver_events', {}), runner)
+        if any(docker_dns_case(case) for case in dns['cases']):
+            groups, coverage = {}, {'state': 'not_requested'}
+            lifecycle_reader = None
+            if search_events:
+                result = runner.read_journal_window(since_us, until_us, boot_id=boot_id,
+                                                    query='docker_dns_events', system=system_journal)
+                groups, coverage = partition(result, since_us, until_us, boot_id)
+
+                def lifecycle_reader():
+                    events = runner.read_journal_window(since_us, until_us, boot_id=boot_id,
+                                                        query='docker_lifecycle_journal', system=system_journal)
+                    return partition(events, since_us, until_us, boot_id)
+
+            attach_docker_dns(dns, data['investigations'], groups, coverage, runner=runner, sources=sources,
+                              archived=archived, lifecycle_reader=lifecycle_reader)
+    now_us = until_us if mode == 'now' else int(clock()*1_000_000)
+    data['docker_network_recording'] = docker_recording_status(runner, data, *archived, now_us=now_us)
+    if resolver_target is not None:
+        from .resolver_context import collect as resolver_context
+        data['resolver_context'] = resolver_context(resolver_target, sources=sources, runner=runner)
     if atop_date and len(data['investigations'])!=1:
         data['atop']={'state':'unavailable','reason':'select_one_retained_boot_for_optional_recording_correlation',
                       'samples':[],'correlations':[]}
+    if sysstat_history:
+        from .sysstat_history import WINDOW_SECONDS, collect as replay_sysstat
+
+        start, end = since_us, until_us
+        if mode == 'before-restart' and len(data['investigations']) == 1:
+            records = data['investigations'][0]['journal_records']
+            if records:
+                end = max(row['reference']['realtime_us'] for row in records)
+                start = max(0, end - WINDOW_SECONDS * 1000000)
+        data['sysstat'] = replay_sysstat(runner, start, end)
+        if mode == 'before-restart' and end is not None:
+            data['sysstat']['window_basis'] = 'The last retained journal receipt for the selected boot anchors this replay.'
     for requested,key,collector in ((pstore,'pstore',pstore_collector),(pstore_archive,'pstore_archive',pstore_archive_collector)):
         if requested:
             if key=='pstore':
@@ -201,6 +245,8 @@ def collect(runner=None,*,sources=None,mode='now',boot_id=None,boot_index=None,s
     data['optional_sources']={key:(data[key]['state'] if key in data else
         data['investigations'][0].get('atop',{}).get('state','unavailable') if key=='atop' and atop_date and len(data['investigations'])==1 else 'not_requested')
         for key in ('atop','pstore','pstore_archive')}
+    if sysstat_history:
+        data['optional_sources']['sysstat'] = data['sysstat']['state']
     for source in data['current'].values():
         source['inquiry_context']={'mode':mode,'requested_window':dict(data['requested_window']),
             'requested_boot_filter':data['boot_filter']['requested'],'resolved_boot_filter':boot_id,
@@ -242,7 +288,9 @@ def story(data):
             if source and (source.get('state') not in {'available','not_requested'} or source.get('unsupported_messages_in_response')):
                 gaps.append('Some requested journal searches or message bodies could not be assessed.')
         if child.get('state')!='available':gaps.append('A boot partition has no usable main journal tail; independent source results remain available.')
+    dns_cases = data.get('dns_investigation', {}).get('cases', [])
     if faults:answer='Recorded problems to investigate: '+'; '.join(dict.fromkeys(finding['title'] for finding,child in faults)) +'.'
+    elif dns_cases:answer='Recorded DNS or name-resolution failures need review. Wider resolver impact is unverified.'
     elif data['state']=='unavailable':answer='The requested journal evidence could not be assessed. No fault or absence of faults can be established.'
     elif gaps:answer='Available records were checked, but the requested evidence has coverage gaps. What happened remains unverified.'
     else:answer='No supported fault pattern matched the readable records in this scope. This is not an all-clear.'
@@ -270,6 +318,8 @@ def story(data):
     chosen = first_check(data)
     next_step = ('Open a current reading or recorded report for its meaning, original evidence and next investigation.'
                  if chosen is None else chosen[1]['next_step'])
+    if chosen is None and dns_cases:
+        next_step = dns_cases[0]['first_check']
     return {'answer':answer,'assessment':assessment,'scope':scope,'next':next_step,
             'cause':'Underlying cause: Unknown. Current readings are not evidence of past conditions.',
             'ending':'Last retained records do not prove a crash, freeze or complete shutdown. Boot-local timelines remain separate.',
@@ -305,6 +355,37 @@ def render(data,out):
     print('Faultlens - Investigate (read-only)',file=out)
     for key in ('answer','scope','cause'):line(out,view[key])
     line(out, 'Next check: '+view['next'])
+    if recording := data.get('docker_network_recording'):
+        from .docker_recording_status import detail as recording_detail
+
+        print('\nDocker IP recording', file=out)
+        for label, value in recording_detail(recording).items():
+            for item in value if isinstance(value, list) else [value]:
+                line(out, f'{label} | {item}')
+    if dns := data.get('dns_investigation'):
+        from .dns_investigation import historical_resolver_detail
+
+        print('\nDNS and local resolver', file=out)
+        if not dns['cases']:
+            line(out, 'No supported DNS failure retained. Resolver and lookup health are unknown.')
+        for case in dns['cases']:
+            line(out, f"{case['unit']} | {case['symptom']} | {case['assessment']}")
+            if replica := case['evidence'][0].get('replica'):
+                line(out, 'Reporting container: '+replica.get('identifier', 'Unknown')+'. '+replica['reason'], '  ')
+            for label, value in historical_resolver_detail(case.get('historical_resolver')).items():
+                line(out, f'{label} | {value}', '  ')
+            line(out, case['reason'], '  ')
+            line(out, case['uncertainty'], '  ')
+            line(out, 'First check: '+case['first_check'], '  ')
+        line(out, dns['scope'])
+        if dns['partial']:
+            line(out, 'DNS evidence coverage is incomplete. See source coverage and retained evidence.')
+    if resolver := data.get('resolver_context'):
+        from .resolver_context import detail as resolver_detail
+        print('\nCurrent resolver configuration', file=out)
+        for label, value in resolver_detail(resolver).items():
+            for item in value if isinstance(value, list) else [value]:
+                line(out, f'{label} | {item}')
     from .root_cause import detail
     overview=data.get('root_cause_overview',{})
     if overview:
@@ -391,6 +472,19 @@ def render(data,out):
         line(out,'Retained boot identity: '+child['selected_boot']['boot_id'])
         render_source(child,out)
     for gap in view['gaps']:line(out,'Coverage gap: '+gap)
+    if source := data.get('sysstat'):
+        from .sysstat_history import detail as sysstat_detail, sample_detail as sysstat_sample_detail
+
+        print('\nSysstat history', file=out)
+        line(out, source['state'].capitalize())
+        for label, value in sysstat_detail(source).items():
+            for item in value if isinstance(value, list) else (value,):
+                line(out, label + ' | ' + item, '  ')
+        if source['samples']:
+            line(out, 'Latest retained interval')
+            for label, value in sysstat_sample_detail(source['samples'][-1]).items():
+                for item in value if isinstance(value, list) else (value,):
+                    line(out, f'{label} | {item}', '  ')
     for key in ('pstore','pstore_archive','atop'):
         if key in data:line(out,key+': '+data[key]['state']+'; independent source, boot association unverified. Use --json for retained fields.')
     line(out,'Next: '+view['next'])

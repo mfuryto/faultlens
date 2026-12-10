@@ -88,8 +88,10 @@ cases on an eBPF-capable systemd host. It uses existing tracing and transient
 unit permissions and reports the writer PID, invocation, and uncertain outcome.
 
 Installation needs package-manager privileges; launching Faultlens does not. Source
-permissions/retention still control available evidence. No recording or wider access
-is configured by installing the application. Installing optional distribution tools
+permissions/retention still control available evidence. The package ships an optional
+Docker recording user timer. Activate it as the same account that runs Investigate
+with `systemctl --user enable --now faultlens-docker-network.timer`. Docker access
+and timer activation are separate from installing the package. Installing optional distribution tools
 separately can have their own service side effects; they are not installed by this
 package. Keep the previous `.deb` if a manual rollback is needed; do not assume an
 APT repository exists. Future updates must use a newer version for normal upgrades.

@@ -80,6 +80,37 @@ class ServiceBaselineTests(unittest.TestCase):
 
 
 class ProcessBaselineTests(unittest.TestCase):
+    def test_same_name_in_two_recorded_cgroups_does_not_mix_baselines(self):
+        source = self.local_source()
+        worker = '/system.slice/worker.service'
+        other = '/system.slice/other.service'
+        for sample in source['samples']:
+            extended = sample['extended']
+            original = extended['process_details'][0]
+            extended['process_details'].append(dict(original, pid=43, tgid=43, user_cpu_ticks=3600))
+            extended['cgroups'] = {'state': 'available', 'members': {worker: [42], other: [43]}}
+        target = source['samples'][-1]['extended']['process_details'][0]
+        target['user_cpu_ticks'] = 3000
+        baseline = evaluate_processes(source)
+        row, = baseline['deviations']
+        self.assertEqual(('private-process (' + worker + ') / CPU', worker, 5),
+                         (row['label'], row['details']['Recorded cgroup'], row['median']))
+        self.assertEqual('Limited', row['confidence'])
+        members = source['samples'][-2]['extended']['cgroups']['members']
+        members[other].append(members.pop(worker)[0])
+        self.assertFalse(evaluate_processes(source)['deviations'])
+
+    def test_legacy_name_only_comparison_stops_at_conflicting_recorded_groups(self):
+        source = self.local_source()
+        worker = '/system.slice/worker.service'
+        other = '/system.slice/other.service'
+        for sample in source['samples'][:-1]:
+            sample['extended']['cgroups'] = {'state': 'available', 'members': {worker: [42]}}
+        source['samples'][-1]['extended']['process_details'][0]['user_cpu_ticks'] = 3000
+        self.assertEqual('deviations', evaluate_processes(source)['state'])
+        source['samples'][-2]['extended']['cgroups']['members'] = {other: [42]}
+        self.assertEqual('insufficient', evaluate_processes(source)['state'])
+
     def test_matched_days_compare_process_cpu_independently_of_host_cpu(self):
         report = process_investigation()
         baseline = report['investigations'][0]['atop']['process_baseline']

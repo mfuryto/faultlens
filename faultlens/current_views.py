@@ -259,10 +259,13 @@ def _network(data):
              'Network evidence is incomplete; inspect the available comparisons and source gaps.' if context_gaps or gaps or not interfaces or unavailable or (sockets is not None and sockets['state']!='available') else
              'No supported error/drop or protocol-pressure growth was observed in this short sample.')
     if context_gaps:summary+=' Some requested network context could not be assessed.'
-    elapsed=timing.get('elapsed_seconds')
     step=('Inspect highlighted error/pressure counters and service symptoms; compare legitimate workload before changes.' if review or pressure or extra_review else
           'Inspect the source/comparison gaps needed for your investigation; missing data is not zero activity.' if context_gaps or gaps or not interfaces or unavailable or (sockets is not None and sockets['state']!='available') else
           'No change follows from this sample alone. Repeat during a network symptom; inspect sockets if a service cannot be reached.')
+    if data.get('conntrack_capacity', {}).get('near_limit_reads'):
+        summary = 'Connection tracking reached at least 90% of the reported limit in a short read. ' + summary
+        step = data['conntrack_capacity']['next_check']
+    elapsed=timing.get('elapsed_seconds')
     scope='Current network namespace; interval '+(duration(elapsed) if elapsed is not None else 'not verified')+'. No interface-layer totals or verified forwarding/role claims.'
     if data.get('network_context'):scope+=' Configured addresses/routes and reported owners are separate sequential reads; no connectivity or policy verdict.'
     return summary,step,rows,scope

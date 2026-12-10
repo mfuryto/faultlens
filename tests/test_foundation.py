@@ -84,11 +84,14 @@ class CollectorTests(unittest.TestCase):
     def test_dependencies_describe_implemented_features_only(self):
         with patch.object(self.runner, 'available', return_value=False):
             items = {i.key: i for i in check(self.sources, self.runner) if i.key.startswith('dependency.')}
-        self.assertEqual({'dependency.' + name for name in ('free', 'df', 'systemctl', 'journalctl', 'systemd-analyze', 'atop', 'ss', 'who', 'loginctl', 'ip', 'bridge', 'busctl', 'git', 'docker', 'nft', 'iptables-save', 'ip6tables-save', 'iptables', 'ip6tables', 'ufw', 'fail2ban-client', 'bpftrace', 'systemd-run')}, set(items))
+        self.assertEqual({'dependency.' + name for name in ('free', 'df', 'systemctl', 'journalctl', 'systemd-analyze', 'atop', 'ss', 'who', 'loginctl', 'ip', 'bridge', 'busctl', 'git', 'docker', 'nft', 'iptables-save', 'ip6tables-save', 'iptables', 'ip6tables', 'ufw', 'fail2ban-client', 'bpftrace', 'systemd-run', 'sadf', 'smartctl', 'curl')}, set(items))
         self.assertIn('Optional:', items['dependency.atop'].explanation)
         self.assertIn('Optional:', items['dependency.git'].explanation)
         self.assertIn('Optional:', items['dependency.docker'].explanation)
+        self.assertIn('Optional:', items['dependency.curl'].explanation)
         self.assertIn('Optional:', items['dependency.bpftrace'].explanation)
+        self.assertIn('Optional:', items['dependency.sadf'].explanation)
+        self.assertIn('Optional:', items['dependency.smartctl'].explanation)
         self.assertIn('Feature dependency:', items['dependency.journalctl'].explanation)
         self.assertTrue(all(i.state == 'unavailable' for i in items.values()))
 

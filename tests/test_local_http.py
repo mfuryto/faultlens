@@ -8,7 +8,7 @@ import socket
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from faultlens.local_http import MAX_RESPONSE_HEADERS, check, detail, parse_endpoint
+from faultlens.local_http import MAX_RESPONSE_HEADERS, check, detail, parse_endpoint, summary
 
 PROBE_TOKEN = 'a' * 32
 
@@ -33,6 +33,51 @@ class EndpointTests(unittest.TestCase):
                     'http://localhost/bad%escape', ' http://localhost/', 'http://localhost/' + 'x' * 2048):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 parse_endpoint(url)
+
+
+class SummaryTests(unittest.TestCase):
+    def test_confirmed_writer_and_shared_owners_show_the_basis_for_attribution(self):
+        target = {'unit': 'worker.service', 'invocation_id': 'a' * 32, 'boot_id': 'b' * 32}
+        observed = dict(target, manager_confirmed=True, pids=(42, 56))
+        for sender, basis, certainty in ((42, 'verified writer', 'Writer confirmed (PID 42).'),
+                                         (None, 'socket ownership', 'Response writer unverified.')):
+            with self.subTest(sender=sender):
+                result = {'status': 204, 'identity': dict(observed, sender_pid=sender)}
+                rows = list(summary(result, target).items())
+                self.assertEqual([
+                    ('HTTP response', 'Endpoint answered · HTTP 204 (success)'),
+                    ('Systemd invocation', f"worker.service / {target['invocation_id']} ({basis}) · Same invocation"),
+                    ('Writer and uncertainty', certainty),
+                ], rows)
+
+    def test_server_error_still_counts_as_a_response_from_a_different_invocation(self):
+        target = {'unit': 'worker.service', 'invocation_id': 'a' * 32, 'boot_id': 'b' * 32}
+        observed = dict(target, invocation_id='c' * 32, manager_confirmed=True, sender_pid=42)
+        view = summary({'status': 503, 'identity': observed}, target)
+        self.assertIn('HTTP 503 (server error)', view['HTTP response'])
+        self.assertIn('Different invocation', view['Systemd invocation'])
+        self.assertIn(observed['invocation_id'], view['Systemd invocation'])
+        self.assertNotIn(target['invocation_id'], view['Systemd invocation'])
+        view = summary({'status': 503, 'identity': dict(observed, boot_id=None)}, target)
+        self.assertIn('Link to the selected invocation is unverified.', view['Writer and uncertainty'])
+
+    def test_proxy_response_does_not_confirm_the_selected_services_response(self):
+        target = {'unit': 'worker.service', 'invocation_id': 'a' * 32, 'boot_id': 'b' * 32}
+        observed = dict(target, unit='proxy.service', invocation_id='c' * 32, manager_confirmed=True, sender_pid=42)
+        view = summary({'status': 204, 'identity': observed}, target)
+        self.assertIn('proxy.service', view['Systemd invocation'])
+        self.assertIn('Different service', view['Systemd invocation'])
+        self.assertIn('The selected service’s response is unverified.', view['Writer and uncertainty'])
+
+    def test_missing_response_or_attribution_does_not_inherit_the_selected_invocation(self):
+        target = {'unit': 'worker.service', 'invocation_id': 'a' * 32}
+        view = summary({'status': None, 'state': 'timeout'}, target)
+        self.assertEqual('No usable response', view['HTTP response'])
+        self.assertEqual('Unverified', view['Systemd invocation'])
+        self.assertEqual('The check timed out.', view['Writer and uncertainty'])
+        view = summary({'status': 204, 'identity': dict(target, manager_confirmed=False)}, target)
+        self.assertEqual('Unverified', view['Systemd invocation'])
+        self.assertEqual('Response writer unverified.', view['Writer and uncertainty'])
 
 
 class LocalHttpTests(unittest.IsolatedAsyncioTestCase):

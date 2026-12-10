@@ -15,6 +15,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 MAX_WHEEL = 16 * 1024 * 1024
 MAX_EXPANDED = 128 * 1024 * 1024
+RECORDER_UNITS = ('faultlens-docker-network.service', 'faultlens-docker-network.timer',
+                  'faultlens-docker-network-watch.service', 'faultlens-docker-event-journal.service')
 
 
 def digest(path):
@@ -149,6 +151,15 @@ def build(wheelhouse, output, *, version=None, epoch=None, revision=None):
         public = stage/'usr/bin/faultlens'
         public.parent.mkdir(parents=True)
         public.symlink_to('/usr/share/faultlens/bin/faultlens')
+        user_units = stage/'usr/lib/systemd/user'
+        user_units.mkdir(parents=True)
+        for name in RECORDER_UNITS:
+            source = ROOT/'packaging/debian'/name
+            if source.is_symlink():
+                raise ValueError('Systemd unit symlinks are not package inputs')
+            raw = source.read_bytes()
+            (user_units/source.name).write_bytes(raw)
+            inputs[str(source.relative_to(ROOT))] = hashlib.sha256(raw).hexdigest()
         docs = stage/'usr/share/doc/faultlens'
         docs.mkdir(parents=True)
         for name, source in (('copyright',ROOT/'NOTICE'),('LICENSE',ROOT/'LICENSE'),

@@ -1,0 +1,9 @@
+[Unit]
+Description=Capture Docker IP assignments for FaultLens
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/faultlens record-docker-network
+TimeoutStartSec=20s
+UMask=0077
+NoNewPrivileges=yes

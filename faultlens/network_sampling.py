@@ -1,16 +1,22 @@
 """Three bounded independent intervals; no continuous recording or invented baseline."""
 from datetime import datetime,timezone
+from .conntrack_capacity import assess, sample as conntrack_sample
+from .linux import LinuxSources
 from .network import collect
 
 
 def sampled(sources=None,*,command='network',sample_seconds=.1,reader=None):
     reader=reader or collect;samples=[]
+    sources = sources if sources is not None else LinuxSources()
+    conntrack = []
     for index in range(3):
         started=datetime.now(timezone.utc).isoformat()
         item=reader(sources,command=command,sample_seconds=sample_seconds,extended=True)
+        conntrack.append(conntrack_sample(sources))
         samples.append({'sample_index':index,'started_at':started,'finished_at':item['collected_at'],
             'sample':item['sample'],'state':item['state'],'observations':item['observations'],'findings':item['findings']})
     data=item;data['network_samples']=samples
+    data['conntrack_capacity'] = assess(conntrack)
     grouped={}
     for sample in samples:
         for finding in sample['findings']:

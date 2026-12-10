@@ -29,7 +29,7 @@ def trusted_metadata(metadata, directory=False, allow_group_write=False):
 
 def open_log_directory(kind: str) -> int:
     """Pin one supported protected log directory; caller closes its descriptor."""
-    if kind not in {'atop', 'journal'}:
+    if kind not in {'atop', 'journal', 'sysstat', 'sa'}:
         raise ValueError('Unsupported log directory')
     directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
@@ -61,3 +61,29 @@ def open_recording(date: str) -> int:
             raise
     finally:
         os.close(directory)
+
+
+def open_sysstat_recording(date: str) -> int:
+    """Open a fixed Sysstat file; the decoder verifies its recorded date."""
+    recording_date(date)
+    for kind in ('sysstat', 'sa'):
+        try:
+            directory = open_log_directory(kind)
+        except FileNotFoundError:
+            continue
+        try:
+            for name in ('sa' + date, 'sa' + date[-2:]):
+                try:
+                    descriptor = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                         dir_fd=directory)
+                except FileNotFoundError:
+                    continue
+                try:
+                    trusted_metadata(os.fstat(descriptor))
+                    return descriptor
+                except BaseException:
+                    os.close(descriptor)
+                    raise
+        finally:
+            os.close(directory)
+    raise FileNotFoundError('No supported Sysstat recording')

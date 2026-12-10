@@ -179,23 +179,52 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((204, (len(interim), len(interim + final))), await response_status(reader))
 
     async def test_terminal_tracing_requires_the_explicit_trace_action(self):
-        from textual.widgets import Input, Static
-        from faultlens.textual_app import FaultlensApp, LocalHttpDialog
+        from textual.widgets import Collapsible, Input, Static
+        from faultlens.textual_app import DetailDialog, FaultlensApp, LocalHttpDialog
+        from faultlens.workspace import Entry
 
         app = FaultlensApp(initial_collect=False)
         endpoint = 'http://localhost:8080/health'
+        target = {'unit': 'worker.service', 'invocation_id': 'a' * 32, 'boot_id': 'b' * 32}
+        identity = dict(target, pid=None, pids=(42, 56), manager_confirmed=True, sender_pid=None,
+                        reason='All reported socket owners matched one invocation.')
         result = {'endpoint': endpoint, 'status': 204, 'checked_at_us': 1_760_000_000_000_000,
-                  'kernel_trace': 'The local kernel denied tracing.'}
-        with patch('faultlens.local_http.check', new_callable=AsyncMock, return_value=result) as probe:
+                  'identity': identity, 'kernel_trace': 'The local kernel denied tracing.'}
+        timed_out = dict(result, status=None, state='timeout', identity=None, kernel_trace=None)
+        with patch('faultlens.local_http.check', new_callable=AsyncMock, side_effect=(result, timed_out)) as probe:
             async with app.run_test(size=(80, 24)) as pilot:
-                dialog = LocalHttpDialog({'unit': 'worker.service'})
-                await app.push_screen(dialog)
+                entry = Entry(('Application response',), {}, navigation={'local_http_check': target})
+                await app.push_screen(DetailDialog(entry, {}))
                 await pilot.pause()
+                await pilot.click('#local-http-check')
+                await pilot.pause()
+                dialog = app.screen
+                self.assertIsInstance(dialog, LocalHttpDialog)
+                evidence = dialog.query_one('#http-evidence', Collapsible)
+                self.assertFalse(evidence.display)
                 dialog.query_one('#http-endpoint', Input).value = endpoint
                 probe.assert_not_awaited()
                 await pilot.click('#run-http-trace')
                 await pilot.pause()
                 probe.assert_awaited_once_with(endpoint, kernel_trace=True)
                 rendered = str(dialog.query_one('#http-result', Static).render())
-                self.assertIn('HTTP 204', rendered)
-                self.assertIn('The local kernel denied tracing.', rendered)
+                labels = ('HTTP response', 'Systemd invocation', 'Writer and uncertainty')
+                self.assertEqual(list(labels), [line.split('  ', 1)[0] for line in rendered.splitlines()])
+                self.assertIn('HTTP 204', rendered.splitlines()[0])
+                self.assertIn(target['invocation_id'], rendered.splitlines()[1])
+                self.assertIn('Response writer unverified.', rendered.splitlines()[2])
+                self.assertTrue(evidence.display)
+                self.assertTrue(evidence.collapsed)
+                await pilot.click('#http-evidence CollapsibleTitle')
+                await pilot.pause()
+                self.assertFalse(evidence.collapsed)
+                self.assertIn('The local kernel denied tracing.',
+                              str(dialog.query_one('#http-evidence-text', Static).render()))
+                await pilot.click('#run-http-trace')
+                await pilot.pause()
+                self.assertEqual(2, probe.await_count)
+                self.assertTrue(evidence.collapsed)
+                rendered = str(dialog.query_one('#http-result', Static).render())
+                self.assertIn('No usable response', rendered.splitlines()[0])
+                self.assertIn('Unverified', rendered.splitlines()[1])
+                self.assertNotIn(target['invocation_id'], rendered)

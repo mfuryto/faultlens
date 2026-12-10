@@ -1,0 +1,14 @@
+[Unit]
+Description=Capture Docker IP assignments on network events for FaultLens
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/faultlens watch-docker-network
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=5s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

@@ -94,6 +94,12 @@ a full read-only image is informational. These current measurements cannot expla
 past pressure. [Source bounds and semantics](architecture/system-process-storage.md)
 remain explicit in each source's details.
 
+For a supported mounted filesystem, select **Read device health** to read
+the current ATA SMART or NVMe health information for its disk. FaultLens
+rechecks the mount and the disk identity. The result shows device-reported
+warnings, reported measurements and why a read was skipped or unavailable.
+Device mapper, RAID and USB bridges require separate device context.
+
 In **Network**, open **Network investigation** for concrete counter, queue, state
 or peer observations, their benign alternatives and next steps. **Socket rows**
 opens the actual referenced rows; **Reported owners** can open a reported system
@@ -703,7 +709,13 @@ application operation separately to confirm recovery.
 
 Investigate opens with the answer, first check and relevant findings. Select
 **All evidence and coverage** to browse the complete retained measurements,
-source limits and chronology. When Atop samples are retained, open
+source limits and chronology. If the interpretation limit was reached, open
+**Uninterpreted retained records**, choose a boot, then select
+**Investigate this boot**. The follow-up keeps the original period and journal
+scope. **Recorded resources** shows the portion of the replay window covered
+by retained intervals and the latest usable sample.
+
+When Atop samples are retained, open
 **Historical baseline** to see the largest actionable deviations, the recorded
 value and its typical value, the strength of the comparison and what to check
 first. The view compares the latest retained interval overlapping a finding
@@ -716,6 +728,16 @@ marked **Limited**. Missing data and gaps reduce coverage. Confidence
 describes the recorded comparison. The workload and incident cause are
 still unverified.
 
+In **Settings**, enable **Replay Sysstat history** to show a separate
+**Sysstat history** entry in Investigate for existing SAR recordings.
+Open the entry for coverage, missing measurement families, restart markers,
+and the recorded CPU, memory, swap, disk, network and pressure values for
+each interval. The view uses the selected window, or the last retained
+journal receipt for **Before restart**, and replays at most two hours.
+It requires the existing `sadf` tool and readable daily recordings.
+Atop and Sysstat may describe the same host counters, so the sources are
+shown separately.
+
 With extended Atop replay enabled, **Multi-day baseline** checks the same
 local time on up to four weekdays or weekend days of the same kind within
 the preceding two weeks. The reference uses one measurement per matched date.
@@ -726,6 +748,12 @@ A match requires at least 75% overlap in the recorded process activity. A well
 supported host comparison requires four dates with at least 90% overlap and
 at least two shared process names. Device and interface comparisons using
 recorded labels remain **Limited**.
+
+When both periods have recorded TCP passive opens or received UDP datagrams,
+FaultLens checks those counts in the same two preceding intervals. A difference
+greater than twofold excludes a reference when the larger count is at least
+20. These are host-wide counts. Missing or low-volume counts leave the
+match based on process activity.
 
 Open **Coverage and limits** to see which dates matched, which recordings
 were missing, and which windows could not be compared. At least two matching
@@ -743,9 +771,13 @@ mapping can leave the comparison unavailable.
 
 With extended Atop enabled, **Process baseline** compares CPU use, resident
 RAM and major page faults for the same recorded process name and instance
-count. It uses matching prior days when available, or six or more comparable
+count. Recorded cgroup membership keeps groups with the same name separate.
+Older recordings can still use a name-based comparison when the references
+give a single consistent group.
+The baseline uses matching prior days when available, or six or more comparable
 preceding intervals. PID changes can occur between recordings. The comparison
-is **Limited** because executable and service identity remain unverified.
+is **Limited** because the recording cannot verify executable or invocation
+identity.
 
 Select a deviation to see the typical value, the reference windows or dates,
 and what to check first. **Records** opens the retained journal reports or
@@ -828,8 +860,12 @@ The check allows plain HTTP on loopback addresses only. `localhost` uses
 `127.0.0.1`. Use `[::1]` for IPv6. The request times out after two seconds
 and stops at the first final HTTP status, including redirects.
 
-The dialog shows when the request ran, the HTTP status and the link to the
-selected service. After receiving the response, FaultLens allows up to three
+The result starts with whether the endpoint answered and its HTTP status,
+the supported systemd invocation, and whether the writer was confirmed.
+An invocation can be supported by socket ownership while the writer remains
+unverified. **Evidence and limits** shows the check time, tracing details,
+and comparison with the selected journal evidence. After receiving the
+response, FaultLens allows up to three
 seconds to identify the accepted server socket
 using both ends of the TCP connection. The socket owner’s cgroup and
 systemd’s properties can corroborate the service. A stable match to the
