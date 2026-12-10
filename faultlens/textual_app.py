@@ -14,7 +14,7 @@ from textual.app import App,ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical,VerticalScroll,Horizontal,Grid
 from textual.screen import ModalScreen
-from textual.widgets import Header,Footer,Static,DataTable,TabbedContent,TabPane,Button,Input
+from textual.widgets import Header,Footer,Static,DataTable,TabbedContent,TabPane,Button,Input,Collapsible
 from textual import constants
 
 constants.LOG_FILE=None
@@ -123,6 +123,8 @@ class DetailDialog(ModalScreen):
                     yield Button('Records', id='baseline-records')
                 if 'local_http_check' in (self.entry.navigation or {}):
                     yield Button('Local HTTP check', id='local-http-check')
+                if self.entry.kind == 'dns_case':
+                    yield Button('Current resolver', id='resolver-context')
                 case = (self.entry.navigation or {}).get('case', {})
                 if (case.get('component') or '').endswith('.service'):
                     yield Button('Check after fix', id='check-after-fix')
@@ -134,8 +136,14 @@ class DetailDialog(ModalScreen):
                     if self.entry.original.get('socket_indices'):yield Button('Socket rows',id='network-sockets')
                 if self.entry.kind=='process' and self.entry.original.get('service'):
                     yield Button('Reported service',id='process-service')
+                if self.entry.kind == 'filesystem':
+                    from .device_health import supports_mount
+
+                    if supports_mount(self.entry.original):
+                        yield Button('Read device health', id='device-health')
                 if 'Timeline position' in (self.entry.detail or {}): yield Button('Position',id='position')
-                if self.entry.kind=='boot': yield Button('Investigate this boot',id='select-boot',variant='primary')
+                if self.entry.kind in {'boot', 'omitted_boot'}:
+                    yield Button('Investigate this boot', id='select-boot', variant='primary')
                 yield Button('Close',id='close')
             with ActionBar(classes='buttons'):
                 yield Button('Evidence',id='pin-evidence')
@@ -172,6 +180,8 @@ class DetailDialog(ModalScreen):
             self.app.push_screen(RecordsDialog(self.data, records=self.entry.navigation['baseline_records']))
         elif event.button.id == 'local-http-check':
             self.app.push_screen(LocalHttpDialog(self.entry.navigation['local_http_check']))
+        elif event.button.id == 'resolver-context':
+            self.app.push_screen(ResolverContextDialog(self.entry.original))
         elif event.button.id in {'port-policy','port-addresses','port-routes','port-targets'}:
             from .port_presentation import view
             kind='ports_listeners' if event.button.id=='port-targets' else 'ports_'+event.button.id.removeprefix('port-')
@@ -241,6 +251,8 @@ class DetailDialog(ModalScreen):
         elif event.button.id=='process-service' and self.entry.kind=='process':
             unit=self.entry.original['service']
             self.app.push_screen(ServiceDialog(Entry((unit,),{'unit':unit},None,'service'),self.data))
+        elif event.button.id == 'device-health':
+            self.app.push_screen(DeviceHealthDialog(self.entry.original['device'], self.entry.original['mount_id']))
         elif event.button.id=='service-context' and self.entry.kind=='service_message':
             index=self.entry.navigation['record_index']
             self.app.push_screen(RecordsDialog(self.data,records=self.data['journal_records'][max(0,index-3):index+4]))
@@ -262,6 +274,18 @@ class DetailDialog(ModalScreen):
                 app.update_status();app.call_later(app.ensure_snapshot)
         elif event.button.id=='select-boot':
             self.app.set_inquiry_anchor(self.entry,self.data)
+            if self.entry.kind == 'omitted_boot':
+                window = self.data['requested_window']
+                if window['since_realtime_us'] is not None and window['until_realtime_us'] is not None:
+                    mode = 'period'
+                else:
+                    mode = 'before-restart'
+                while len(self.app.screen_stack) > 1:
+                    self.app.pop_screen()
+                self.app.start_investigation(mode, start=window['since_realtime_us'], end=window['until_realtime_us'],
+                    boot_selector=self.entry.navigation['boot_id'], preserve_anchor=True,
+                    system_journal=self.data['journal_scope']['requested'] == 'system')
+                return
             source=self.entry.original; boot=source.get('boot',source)
             self.app.session.update_setting('boot_selector',boot['boot_id'])
             if self.app.session.settings.investigation_mode:
@@ -636,6 +660,11 @@ class SourceDialog(ModalScreen):
                        labels.get(row['reason'],'replay unavailable')) for row in self.entry.original['recordings']]
                 hint=' | '.join(dates)+' | s explains coverage'
             if self.entry.kind=='ports_listeners':hint='Collected INPUT policy for new TCP/UDP flows; open a port for conditions and source coverage. Internet reachability has not been tested.'
+            if self.entry.kind == 'firewall_simulation' and self.entry.original.get('edits') == []:
+                hint = 'Open a flow to see matched rules and where an uncertain chain path stops.'
+            if self.entry.kind == 'dns_investigation':
+                hint = ('Resolver and lookup health remain unknown without supporting records.' if not self.entries else
+                        'Open a report for its service, invocation, journal evidence and first check.')
             yield Static(literal(hint),classes='hint')
             yield DataTable(id='source-table',cursor_type='row',zebra_stripes=True)
             empty='No session rows reported; this does not establish that nobody is logged in. s explains coverage.' if self.entry.kind=='login_sessions' else 'No rows in this view. Events may still exist; s explains coverage, e opens originals.'
@@ -645,7 +674,10 @@ class SourceDialog(ModalScreen):
             yield Static(literal(empty),id='source-empty',classes='hint',markup=False)
             with ActionBar(classes='buttons'):
                 yield Button('Previous',id='previous'); yield Button('Next',id='next'); yield Button('Back',id='back')
-            with ActionBar(classes='buttons'):yield Button('Evidence',id='pin-evidence')
+            with ActionBar(classes='buttons'):
+                yield Button('Evidence',id='pin-evidence')
+                if self.entry.kind == 'dns_investigation':
+                    yield Button('Current resolver', id='resolver-context')
 
     def on_mount(self):
         self.rebuild_table()
@@ -685,6 +717,8 @@ class SourceDialog(ModalScreen):
     def on_button_pressed(self,event):
         event.stop()
         if event.button.id=='pin-evidence':self.action_evidence()
+        elif event.button.id == 'resolver-context':
+            self.app.push_screen(ResolverContextDialog())
         elif event.button.id=='next': self.action_next_page()
         elif event.button.id=='previous': self.action_previous_page()
         else: self.dismiss()
@@ -702,7 +736,7 @@ class SourceDialog(ModalScreen):
         from .crash_presentation import source_view
         source=self.entry.original
         explain={'sockets':snapshot_view,'atop':recording_view,'historical_baseline':baseline_detail,'pstore':source_view,'pstore_archive':source_view}
-        if (self.entry.navigation or {}).get('network_context_source'):detail=self.entry.detail
+        if self.entry.kind == 'dns_investigation' or (self.entry.navigation or {}).get('network_context_source'):detail=self.entry.detail
         elif self.entry.kind in {'port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','observations','interfaces','failed_services','scope_details','login_sessions','service_messages','processes','filesystems'}: detail=self.entry.detail or {'What it means':'Retained source rows only; open an individual row for context.'}
         elif self.entry.kind in explain: detail=explain[self.entry.kind](source)
         else:
@@ -775,7 +809,7 @@ class ValueDialog(ModalScreen):
             if self.label_text in {'Incident start (date/time)','Incident end (date/time)'}:
                 from .time_window import HELP
                 yield Static(HELP,markup=False)
-            hint=('Enter reads the proposal and compares it with the retained firewall snapshot.' if self.file_input else
+            hint=('Uses the retained firewall snapshot. Set "compare_filter_states": true in the JSON to show chain paths by conntrack state.' if self.file_input else
                   'Enter applies and saves preferences; Esc cancels.' if self.persistent else 'Session only. Enter applies; Esc cancels.')
             yield Static(hint,id='validation',markup=False)
             with ActionBar(classes='buttons'):
@@ -802,8 +836,132 @@ class ValueDialog(ModalScreen):
         self.dismiss()
 
 
+class ResolverContextDialog(ModalScreen):
+    BINDINGS = [Binding('escape', 'dismiss', 'Close')]
+
+    def __init__(self, case=None):
+        from .dns_investigation import invocation_selector, replica_selector
+
+        super().__init__()
+        self.case = case
+        self.replica = replica_selector(case)
+        self.invocation = invocation_selector(case)
+        self.read_task = None
+
+    def compose(self):
+        with Vertical(classes='dialog'):
+            yield Static('Current resolver configuration', classes='dialog-title', markup=False)
+            yield Static('Enter a service name to find its workload automatically. A local PID is optional.', markup=False)
+            unit = self.case['unit'] if self.case else ''
+            if self.case and self.case['evidence'][0].get('replica'):
+                yield Static('FaultLens can look for the Compose service from the reporting replica. You can also enter a service name.', markup=False)
+                if unit == 'docker.service' or not unit.endswith('.service'):
+                    unit = ''
+            if self.replica:
+                unit = ''
+            yield Input(value=unit, id='resolver-target', max_length=255)
+            with VerticalScroll():
+                yield Static('', id='resolver-result', markup=False)
+            with ActionBar(classes='buttons'):
+                yield Button('Read configuration', id='read-resolver', variant='primary')
+                yield Button('Close', id='close-resolver')
+
+    def on_mount(self):
+        if self.replica:
+            self.start_read()
+
+    def on_input_submitted(self, event):
+        event.stop()
+        self.start_read()
+
+    def on_button_pressed(self, event):
+        event.stop()
+        if event.button.id == 'read-resolver':
+            self.start_read()
+        else:
+            self.dismiss()
+
+    def start_read(self):
+        if self.read_task is not None:
+            return
+        from .resolver_context import selector
+
+        target = self.query_one('#resolver-target', Input).value.strip()
+        automatic = not target and self.replica is not None
+        try:
+            if not automatic:
+                selector(target)
+        except ValueError as error:
+            self.query_one('#resolver-result', Static).update(str(error))
+            return
+        progress = 'Finding the Compose systemd service...' if automatic else 'Reading the selected process configuration...'
+        self.query_one('#resolver-result', Static).update(progress)
+        self.query_one('#read-resolver', Button).disabled = True
+        self.read_task = asyncio.create_task(self.collect(None if automatic else target))
+
+    async def collect(self, target):
+        from .resolver_context import detail, selector, with_journal
+
+        try:
+            replica = self.replica if target is None or selector(target)[1] else None
+            invocation = {'invocation': self.invocation} if replica and self.invocation is not None else {}
+            report = await ui_collection.collect_resolver_context(target, replica=replica, **invocation)
+            self.query_one('#resolver-result', Static).update(Text(detail_text(detail(with_journal(report, self.case)))))
+        except (OSError, ValueError, TimeoutError):
+            self.query_one('#resolver-result', Static).update('Could not read the selected configuration. Check local access and retry.')
+        finally:
+            self.read_task = None
+            if self.is_mounted:
+                self.query_one('#read-resolver', Button).disabled = False
+
+    async def on_unmount(self):
+        if self.read_task is not None and not self.read_task.done():
+            self.read_task.cancel()
+            await asyncio.gather(self.read_task, return_exceptions=True)
+
+
+class DeviceHealthDialog(ModalScreen):
+    BINDINGS = [Binding('escape', 'dismiss', 'Close')]
+
+    def __init__(self, selector, mount_id):
+        super().__init__()
+        self.selector = selector
+        self.mount_id = mount_id
+        self.read_task = None
+
+    def compose(self):
+        with Vertical(classes='dialog'):
+            yield Static('Current device health', classes='dialog-title', markup=False)
+            with VerticalScroll():
+                yield Static('Reading the selected disk…', id='device-health-result', markup=False)
+            with ActionBar(classes='buttons'):
+                yield Button('Close', id='close-device-health')
+
+    def on_mount(self):
+        self.read_task = asyncio.create_task(self.collect())
+
+    async def collect(self):
+        from .device_health import detail
+
+        try:
+            report = await ui_collection.collect_device_health(self.selector, self.mount_id)
+            text = detail_text(detail(report))
+        except (OSError, ValueError, TimeoutError):
+            text = 'The device health read could not be completed.'
+        self.query_one('#device-health-result', Static).update(Text(text))
+
+    def on_button_pressed(self, event):
+        if event.button.id == 'close-device-health':
+            self.dismiss()
+
+    async def on_unmount(self):
+        if self.read_task is not None and not self.read_task.done():
+            self.read_task.cancel()
+            await asyncio.gather(self.read_task, return_exceptions=True)
+
+
 class LocalHttpDialog(ModalScreen):
-    """Run a single local request only after the operator selects Run check."""
+    """Show the outcome of one explicitly requested local HTTP check."""
 
     BINDINGS = [Binding('escape', 'dismiss', 'Close')]
 
@@ -823,12 +981,15 @@ class LocalHttpDialog(ModalScreen):
             yield Input(id='http-endpoint', placeholder='http://localhost:8080/health', max_length=MAX_ENDPOINT_LENGTH)
             with VerticalScroll(id='http-result-scroll'):
                 yield Static('', id='http-result', markup=False)
+                with Collapsible(title='Evidence and limits', id='http-evidence'):
+                    yield Static('', id='http-evidence-text', markup=False)
             with ActionBar(classes='buttons'):
                 yield Button('Run check', id='run-http-check', variant='primary')
                 yield Button('Trace check', id='run-http-trace')
                 yield Button('Close', id='close-http-check')
 
     def on_mount(self):
+        self.query_one('#http-evidence', Collapsible).display = False
         self.query_one('#http-endpoint', Input).focus()
 
     def on_input_submitted(self, event):
@@ -847,6 +1008,10 @@ class LocalHttpDialog(ModalScreen):
 
         field = self.query_one('#http-endpoint', Input)
         result = self.query_one('#http-result', Static)
+        evidence = self.query_one('#http-evidence', Collapsible)
+        evidence.collapsed = True
+        evidence.display = False
+        self.query_one('#http-result-scroll', VerticalScroll).scroll_home(animate=False, immediate=True)
         try:
             endpoint = parse_endpoint(field.value)
         except ValueError as error:
@@ -860,11 +1025,14 @@ class LocalHttpDialog(ModalScreen):
         self.check_task = asyncio.create_task(self.collect(endpoint.url, kernel_trace))
 
     async def collect(self, url, kernel_trace):
-        from .local_http import check, detail
+        from .local_http import check, detail, summary
 
         try:
             result = await check(url, kernel_trace=True) if kernel_trace else await check(url)
-            self.query_one('#http-result', Static).update(Text(detail_text(detail(result, self.target))))
+            rows = [Text.assemble((label, 'bold'), '  ', value) for label, value in summary(result, self.target).items()]
+            self.query_one('#http-result', Static).update(Text('\n').join(rows))
+            self.query_one('#http-evidence-text', Static).update(Text(detail_text(detail(result, self.target))))
+            self.query_one('#http-evidence', Collapsible).display = True
             self.query_one('#http-endpoint', Input).disabled = False
             self.query_one('#run-http-check', Button).disabled = False
             self.query_one('#run-http-trace', Button).disabled = False
@@ -906,6 +1074,7 @@ class FaultlensApp(App):
     ActionBar.buttons Button { width: 100%; min-width: 0; margin: 0; }
     #raw-scalar { height: 1fr; }
     #http-result-scroll { height: auto; max-height: 9; }
+    #http-evidence { padding: 0; border: none; }
     '''
     BINDINGS=[Binding('q','quit','Quit'),Binding('r','refresh','Refresh'),Binding('enter','open','Open'),
               Binding('e','original','Original'),Binding('v','evidence','Evidence'),Binding('/','search','Search'),Binding('n','next_match','Next match'),
@@ -1053,7 +1222,7 @@ class FaultlensApp(App):
             if data['command'] == 'investigate':
                 summary = Text('Start here  ', style='bold').append(literal(
                     'Open First check for the recommended next step. All evidence and coverage opens the full investigation.'
-                    if data['root_cause_overview']['cases'] else
+                    if any(entry.cells[0] == 'First check' for entry in entries) else
                     'Open Investigation answer for the result, or All evidence and coverage for source limits.'))
             else:
                 summary=Text('Assessment  ',style='bold').append(literal(view.get('assessment',view['answer'])))
@@ -1246,11 +1415,12 @@ class FaultlensApp(App):
         self.notice='Network follow-up: journal scope uses Settings; optional boot filter cleared. Inspect original peers/ports and service logs; the query is not peer-filtered.'
         self.update_status()
 
-    def start_investigation(self,mode,*,start=None,end=None,preserve_anchor=False):
+    def start_investigation(self,mode,*,start=None,end=None,preserve_anchor=False,boot_selector='',system_journal=None):
         if not preserve_anchor:self.inquiry_anchor=None
         self.table_models.clear()
         self.rendered_tables.clear()
-        self.session.settings=replace(self.session.settings,investigation_mode=mode,boot_selector='',
+        self.session.settings=replace(self.session.settings,investigation_mode=mode,boot_selector=boot_selector,
+            system_journal=self.session.settings.system_journal if system_journal is None else system_journal,
             since_us=str(start) if start is not None else self.session.settings.since_us,
             until_us=str(end) if end is not None else self.session.settings.until_us)
         self.persist_settings()
@@ -1322,6 +1492,7 @@ class FaultlensApp(App):
         elif entry.kind=='journal_record': self.push_screen(RecordsDialog(data,record=entry.original))
         elif entry.kind=='service': self.push_screen(ServiceDialog(entry,data))
         elif entry.kind=='raw': self.push_screen(RawDialog(entry.original))
+        elif entry.kind in {'omitted_boots', 'sysstat', 'dns_investigation'}: self.push_screen(SourceDialog(entry,data))
         elif entry.kind in {'system_changes','root_cause_overview','investigation_details','historical_baseline','ports_rule_order','firewall_firewalld','firewall_firewalld_policies','firewall_firewalld_rich','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','retained_report','service_messages','finding_group','sockets','atop','pstore','pstore_archive','ssh_analysis','firewall_analysis','event_search','analysis','timeline','observations','interfaces','failed_services','scope_details','login_sessions','processes','filesystems'}:
             self.push_screen(SourceDialog(entry,data))
         else: self.push_screen(DetailDialog(entry,data))

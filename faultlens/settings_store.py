@@ -4,13 +4,11 @@ from dataclasses import asdict
 import json
 import os
 from pathlib import Path
-import secrets
-import stat
 
+from .local_storage import private_directory, read_private, replace_private
 from .tui_model import Settings
 
 MAX_BYTES=8192
-DIRECTORY_FLAGS=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
 
 
 def validated(values):
@@ -61,42 +59,10 @@ class SettingsStore:
         self.path=self.base/'faultlens'/'settings.json'
 
     def directory(self,create=False):
-        """Walk with directory descriptors so no symlink component is followed."""
-        fd=os.open('/',DIRECTORY_FLAGS)
-        try:
-            for part in self.base.parts[1:]:
-                try: child=os.open(part,DIRECTORY_FLAGS,dir_fd=fd)
-                except FileNotFoundError:
-                    if not create: raise
-                    os.mkdir(part,0o700,dir_fd=fd)
-                    child=os.open(part,DIRECTORY_FLAGS,dir_fd=fd)
-                os.close(fd); fd=child
-            info=os.fstat(fd)
-            if info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)&0o022:
-                raise ValueError('Unsafe configuration directory')
-            if create:
-                try: os.mkdir('faultlens',0o700,dir_fd=fd)
-                except FileExistsError: pass
-            child=os.open('faultlens',DIRECTORY_FLAGS,dir_fd=fd)
-            os.close(fd); fd=child
-            info=os.fstat(fd)
-            if info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)&0o077:
-                raise ValueError('Unsafe preference directory')
-            return fd
-        except BaseException:
-            os.close(fd); raise
+        return private_directory(self.base, 'faultlens', create=create)
 
     def read_file(self,directory):
-        fd=os.open('settings.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=directory)
-        try:
-            info=os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_nlink!=1
-                    or stat.S_IMODE(info.st_mode)&0o077 or info.st_size>MAX_BYTES):
-                raise ValueError('Unsafe preference file')
-            data=os.read(fd,MAX_BYTES+1)
-            if len(data)>MAX_BYTES: raise ValueError('Preference size limit')
-            return data
-        finally: os.close(fd)
+        return read_private(directory, 'settings.json', MAX_BYTES)
 
     def load(self,defaults):
         try:
@@ -108,15 +74,17 @@ class SettingsStore:
             if (not isinstance(value,dict) or set(value)!={'schema_version','settings'}
                     or type(value['schema_version']) is not int or value['schema_version'] not in {1,2}):
                 raise ValueError('Unsupported preference format')
+            previous = value['settings']
+            if isinstance(previous, dict) and 'sysstat_history' not in previous:
+                previous = {**previous, 'sysstat_history': False}
             if value['schema_version']==1:
-                previous=value['settings']
                 expected=set(asdict(Settings()))-{'investigation_mode'}
                 if not isinstance(previous,dict) or set(previous)!=expected: raise ValueError('Invalid legacy preference fields')
                 migrated=dict(previous)
                 migrated['investigation_mode']=('period' if previous.get('since_us') and previous.get('until_us') else
                     '' if previous.get('since_us') or previous.get('until_us') else 'before-restart')
                 return validated(migrated),'Migrated boot-scoped preferences; previous filter retained. Choose Problems now or A selected period for an unfiltered inquiry.'
-            return validated(value['settings']),'Preferences loaded for this user.'
+            return validated(previous),'Preferences loaded for this user.'
         except FileNotFoundError: return defaults,'Preferences: defaults; changes will be saved.'
         except (OSError,ValueError,RecursionError,argparse.ArgumentTypeError):
             return defaults,'Saved preferences unavailable or invalid; defaults in use.'
@@ -125,19 +93,9 @@ class SettingsStore:
         payload=json.dumps({'schema_version':2,'settings':asdict(validated(asdict(settings)))},
                            ensure_ascii=True,allow_nan=False,indent=2).encode()+b'\n'
         if len(payload)>MAX_BYTES: raise ValueError('Preference size limit')
-        directory=self.directory(create=True); temporary='.settings-'+secrets.token_hex(16)
+        directory=self.directory(create=True)
         try:
             try: self.read_file(directory)
             except FileNotFoundError: pass
-            fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=directory)
-            try:
-                os.fchmod(fd,0o600)
-                with os.fdopen(fd,'wb',closefd=False) as output:
-                    output.write(payload); output.flush(); os.fsync(fd)
-            finally: os.close(fd)
-            os.replace(temporary,'settings.json',src_dir_fd=directory,dst_dir_fd=directory)
-            os.fsync(directory)
-        finally:
-            try: os.unlink(temporary,dir_fd=directory)
-            except FileNotFoundError: pass
-            finally: os.close(directory)
+            replace_private(directory, 'settings.json', payload)
+        finally: os.close(directory)

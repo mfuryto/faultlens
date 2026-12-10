@@ -338,6 +338,22 @@ Replay is limited to two hours and at most two dates. Missing dates are reported
 separately and usable samples are kept. The technical `diagnose` command uses
 the explicit filename date. Pstore remains unattributed to a time or boot. See [time-selection design](architecture/incident-time-window.md).
 
+### Sysstat history
+
+Request existing Sysstat recordings as separate historical context for a
+selected period:
+
+```bash
+faultlens investigate --mode period --since 2026-12-09T19:00:00Z --until 2026-12-09T19:30:00Z --sysstat-history
+```
+
+This optional source uses trusted `sadf` and date-named recordings under
+`/var/log/sysstat` or `/var/log/sa`. It reports coverage, CPU, memory, swap,
+disk, network, and pressure when those activities were recorded. Use
+`--json` for all retained samples. Missing recordings, unavailable activity
+fields and unsupported formats stay visible as coverage gaps. Sysstat
+observations remain separate from Atop and journal boot attribution.
+
 ## Unavailable log evidence
 
 A failed boot listing, inaccessible/failed journal read, empty unusable tail or
@@ -364,6 +380,21 @@ No arbitrary path, process control, repair or cleanup is accepted. These are bou
 current-namespace readings, not complete inventory or historical conclusions.
 See [process and storage design](architecture/system-process-storage.md).
 
+### Read current health for one disk
+
+```sh
+faultlens device-health --device nvme0n1
+faultlens device-health --device sda --json
+```
+
+Use the name of a direct ATA disk or a native PCIe NVMe namespace with existing
+access to a trusted `smartctl`. A kernel major:minor ID can select a direct
+partition, which is mapped to its whole disk. The TUI also verifies the
+original mount ID. ATA uses the standby guard and skips the read if the power
+mode cannot be checked. An unavailable reading is distinct from a device
+reporting a pass. Device health is current evidence and cannot identify the
+cause of a historical storage fault.
+
 ## Practical network investigation
 
 ```sh
@@ -386,12 +417,221 @@ changed by collection. Readable review cards explain actual growth/queues/states
 reported peers, benign alternatives and next investigations. Peer/port fields do not
 automatically establish outbound initiation, application identity or an attack.
 
-JSON/details include `network_samples`, `network_context` and `network_review`,
+The **Connection tracking** row shows current occupancy against the kernel's
+entry limit. Its details retain all three timestamped reads. FaultLens flags
+reads at or above 90% for review. The row identifies unavailable readings and
+limits that changed during sampling. High occupancy alone does not establish
+packet loss or explain a historical service failure.
+
+JSON/details include `network_samples`, `network_context`, `conntrack_capacity` and `network_review`,
 independent source states, every retained original row and exact references.
 Historical review cards link scan-like/password-failure/UDP report patterns and
 qualified recorded traffic changes to original logs and receipt-time windows.
 Missing or quiet evidence is not an all-clear. No capture, probe, reputation lookup,
 blocking or tuning runs. See [source boundaries and acceptance](architecture/practical-network-investigation.md).
+
+### DNS and local resolver in Investigate
+
+Open **DNS and local resolver** for the selected period or boot. The row shows
+reported resolver faults and individual service lookup errors. Details include
+the reported name, DNS server, service invocation when available, journal
+records and the first check to make. Investigate searches the bounded
+`systemd-resolved` journal source with the same boot, time and access options
+as the other event searches. `--no-search-events` leaves only those signals
+found in the retained journal tail.
+
+FaultLens marks a local resolver relationship when a service names the local
+stub and a matching fault precedes its error by at most 60 seconds in the same
+boot. A reported missing name does not establish a resolver outage. The view
+does not send DNS requests, establish whether the service shares the host
+network namespace, or treat a quiet or incomplete journal as evidence of health.
+
+Choose **Current resolver** in the DNS view to read resolver configuration
+from a running process. With a systemd service name, FaultLens looks for a
+Docker or Podman workload tied to the service by its cgroup or an exact ID
+from a running launcher or monitor. It can use a guarded CID file under
+`/run` when the launcher supplies one. If the launcher supplies a name or
+short ID, or the full ID is absent from process groups, FaultLens can check
+local runtime metadata. This optional lookup uses a trusted `curl` and the
+default local Docker socket or the launcher user's default Podman socket.
+The view shows the launcher reference, returned ID and PID, and how local
+process evidence confirmed the PID. Without a matching cgroup, it requires
+a private PID namespace and a consistent start time. If several containers
+or configuration contexts fit, the result explains the ambiguity. An explicit
+workload PID is still available as a fallback. The same read is available
+with `faultlens investigate --resolver-context NAME.service` or
+`faultlens investigate --resolver-context PID`. For a configuration-only read,
+use `faultlens resolver-context --target PID`.
+
+After a launcher exits, FaultLens can use a successful `ExecStart` from the
+loaded systemd system unit. Docker Compose matching uses a direct `compose up
+-d` or `compose start` command, its project or working directory, and Docker
+labels for the service and Compose files. Podman Quadlet matching uses a
+generated `.container` unit and the literal name in its generated command.
+The container must have started during that launcher and its current PID must
+be corroborated. Multiple matching replicas, reused containers, incompatible
+launcher commands, pending daemon reloads and unavailable metadata stay
+uncertain. The read does not execute Compose or Quadlet commands.
+
+When a DNS report comes from a Docker Compose replica, open the report and
+select **Current resolver**. FaultLens uses a full container ID from a supported
+Docker journald record or a trusted journal process group. It looks for one
+active system unit whose loaded direct Compose command agrees with the live
+container's labels and launcher interval, then verifies the replica and reads
+its current configuration. Multiple compatible units, unreadable definitions
+and scan limits leave automatic selection uncertain. You can enter the service
+name manually in that case. Names and short IDs alone leave the replica uncertain.
+A retained journal entry can identify the historical Compose unit and invocation
+if its trusted process group contains the same full container ID. FaultLens
+looks for that evidence in the DNS report's boot and within the preceding
+60 seconds. A Docker daemon invocation identifies the journal sender.
+Conflicting associations and gaps in the retained journal leave attribution
+uncertain.
+
+The historical unit and invocation remain visible after a service or host
+restart. If FaultLens cannot verify the reporting replica against its original
+invocation, it tries to verify one running container from the historical unit
+name's current Compose definition, launcher interval and runtime metadata.
+The current invocation and resolver configuration appear separately. Multiple
+current replicas or missing metadata leave the current resolver uncertain.
+The current read cannot establish the DNS configuration at the time of the error.
+
+The DNS report shows **Resolver reported at failure** when a supported
+journal message names a resolver and reliably identifies the replica by full
+container ID. An address of `127.0.0.11` matches Docker's embedded resolver.
+
+**Docker upstream at failure** lists recorded failed exchanges from the native
+`docker.service` journal stream for the same question and boot, within the
+15 seconds before the application reported the error. A daemon record with
+the full container ID supports attribution to that replica. Native Docker
+records commonly omit the ID. A matching non-loopback source address and
+transport can support a likely match when no competing replica fits.
+Docker's client address in this log refers to its outgoing socket, so it
+does not identify the application's DNS transaction. Time and question
+alone leave upstream servers as candidates. Loopback addresses, competing
+replicas or missing journal records can leave the upstream unknown. If the
+journal records attempts to several servers, each is shown as an attempt.
+
+When the daemon's DNS record lacks a container ID, FaultLens can use the
+source IP and Docker connect events to match a Compose replica. It can replay
+IP assignments saved before the container was stopped, removed or replaced.
+The view shows the source address, connect time, recording time and any
+retained release time used for the match. If an attempt follows the last
+observation of the IP, a later capture or the current engine buffer must
+still cover the attachment and its lifecycle at the time of the attempt.
+Each match stays within one boot. Shared namespaces, duplicate IPs, clock
+changes and gaps in the event buffer can leave the actual replica uncertain.
+The IP match does not establish an individual DNS transaction.
+
+The Debian package includes an optional systemd **user timer**. Enable it
+from the same account that runs Investigate and already has access to the
+local Docker socket.
+
+```sh
+systemctl --user enable --now faultlens-docker-network.timer
+```
+
+It runs every two minutes while the user manager is running. To keep the user
+manager running after logout, use your system's existing login policy or
+enable lingering for that account with `loginctl enable-linger USER` where
+authorized. The timer can trigger after downtime, but observations begin
+when capture actually runs. Disable it with
+`systemctl --user disable --now faultlens-docker-network.timer`. To save a
+single observation, run `faultlens record-docker-network`.
+
+For short-lived replicas, enable the optional event watcher under the same
+account. It uses the local Docker CLI and can run alongside the timer.
+
+```sh
+systemctl --user enable --now faultlens-docker-network-watch.service
+```
+
+The watcher takes an observation on Docker connect, disconnect, start and
+exit events. If Docker logs the connect before its inventory contains the
+endpoint, the start event can provide another chance to record it. A
+container that disappears before either read can still be missed. After an
+interruption, the watcher reopens the stream and checks the retained Docker
+event buffer and the history saved by earlier timer and watcher recordings.
+Docker retains only its latest 256 events. FaultLens can extend coverage
+beyond that buffer when saved and current event slices contain identical
+events within the same boot and their clocks agree. It can recover an
+attachment supported by a recorded IP assignment, including a replica that
+has since disappeared. Replayed disconnects or exits can also close
+assignments that were already archived. Intervals without an event overlap
+remain uncertain. If neither recorder retained the missing events, the
+archive cannot fill the gap. Disable it with
+`systemctl --user disable --now faultlens-docker-network-watch.service`.
+
+Investigate shows the timer and watcher states, the latest run reported by
+systemd, and the latest successful save for the account. It marks gaps in
+the inquiry's selected time and boot scope, including gaps of more than
+three minutes between observations, boot boundaries, detected clock changes
+and time outside the retained observations. Investigate also counts
+recovered events with confirmed IP evidence, identifies matches supported by
+archived event overlap, and shows remaining intervals and individual events
+whose IP could not be confirmed or saved. Each reconnect evaluates up to
+256 previously unprocessed events and marks older unevaluated periods.
+
+To retain Docker lifecycle events and IP assignments in the system journal,
+enable the optional user service from the account that runs Investigate and
+already has Docker access.
+
+```sh
+systemctl --user enable --now faultlens-docker-event-journal.service
+```
+
+The service records up to eight operational IP assignments when a connect
+or start event can be matched to Docker's current endpoint inventory.
+Investigate searches the retained journal in the selected period, boot and
+journal scope. It can use a journal IP observation even when the local
+FaultLens archive is missing. A journaled exit can close an earlier assignment
+when the lifecycle events have exact overlap, including after a replica has
+been removed. Gaps between observations, conflicting IPs, missing trigger
+events and interrupted sequences leave the match uncertain. Journal retention
+depends on journald's existing configuration. The unit records future
+observations after activation.
+
+If Compose replicas reuse an address, Investigate evaluates each recorded
+attachment against the DNS attempt time. A corresponding disconnect or
+container exit closes the earlier attachment. The DNS details show the
+container ID and connect and release times when the journal supports the
+match. An attempt between attachments, overlapping assignments, missing
+release evidence or equal timestamps at a boundary can leave the owner
+uncertain. A confirmed owner from a different replica is shown separately.
+
+Simultaneous use of an IP on separate Docker networks can leave several
+possible endpoints. When a trusted Docker resolver message supplies a full
+`network-id` or `endpoint-id` (underscore forms are also accepted),
+Investigate checks it against the retained attachment and shows the full
+network and endpoint IDs for a verified match. The standard resolver
+failure log commonly provides only the socket addresses. Without a
+network or endpoint identifier for the attempt, overlapping attachments
+remain uncertain and the possible endpoints are shown. Short, contradictory
+or unverifiable identifiers also leave the match uncertain.
+
+The private archive
+`~/.local/state/faultlens/docker-network.json` stores IP and endpoint
+identities with bounded event history. Each successful write keeps up to
+seven days, 720 observations and 16 MiB, whichever limit is reached first.
+A private watcher history alongside it retains up to 512 event status records.
+
+**Historical Docker DNS settings** shows explicit DNS overrides kept in
+Docker's metadata for that exact Compose replica, including a stopped
+container. Its creation time must precede the DNS report. These settings
+describe configured servers. They cannot establish which resolver the
+application used for the failed lookup. Missing or removed metadata, an empty
+override list and journal messages without an endpoint leave gaps. Today’s
+process resolver file appears separately. The lookup is read-only and bounded
+to four distinct retained container IDs per investigation.
+
+FaultLens shows the process's configured nameservers and NSS hosts order.
+The read uses the selected process root and checks that the process and its
+namespaces stay stable. Unavailable files and unsupported paths are shown as
+coverage gaps. Loopback is interpreted in the process's network namespace.
+The configuration can identify a candidate such as the Docker embedded DNS
+address. Application overrides, listener availability and actual upstream use
+remain unverified. From a DNS journal report, the recorded server and current
+configuration appear separately, even when the service invocation matches.
 
 ## Inquiry provenance and terminal review
 

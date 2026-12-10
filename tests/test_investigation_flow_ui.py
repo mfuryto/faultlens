@@ -9,7 +9,7 @@ from faultlens.textual_app import FaultlensApp,DetailDialog,RecordsDialog,RawDia
 from faultlens.workflows import collect
 from faultlens.overview import incidents
 from faultlens.workspace import Entry,source_table
-from tests.test_problem_workflows import Runner,START,END
+from tests.test_problem_workflows import Runner,START,END,event
 from tests.test_incident_overview import OverviewRunner
 from tests.test_service import ServiceRunner
 
@@ -27,6 +27,36 @@ class InvestigationFlowWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         app.select_page(page);await self.ready(pilot,lambda:app.page==page)
         app.query_one('#grid-'+str(page),DataTable).move_cursor(row=next(i for i,row in enumerate(app.entries[page]) if row.kind==kind))
         await pilot.press('enter')
+
+    async def test_omitted_boot_followup_uses_the_originating_window_and_journal_scope(self):
+        runner = Runner([event(format(index + 1, '032x'), offset=index) for index in range(8)])
+        report = collect(runner, mode='period', since_us=START, until_us=END, system_journal=True)
+        omitted, = report['uninterpreted_records']['tail']
+        requests = []
+
+        async def collector(page, settings):
+            requests.append((page, settings.investigation_mode, settings.since_us, settings.until_us,
+                             settings.boot_selector, settings.system_journal))
+            return report
+
+        app = FaultlensApp(initial_collect=False, collector=collector)
+        app.snapshots[5] = report
+        async with app.run_test(size=(105, 29)) as pilot:
+            await self.select(app, pilot, 5, 'investigation_details')
+            details = app.screen
+            self.assertIsInstance(details, SourceDialog)
+            index = next(index for index, row in enumerate(details.entries) if row.kind == 'omitted_boots')
+            details.query_one(DataTable).move_cursor(row=index)
+            await pilot.press('enter')
+            self.assertIsInstance(app.screen, SourceDialog)
+            self.assertEqual(omitted, app.screen.entries[0].cells[0])
+            await pilot.press('enter')
+            self.assertIsInstance(app.screen, DetailDialog)
+            self.assertIn(omitted, app.screen.entry.original['tail'])
+            self.assertEqual([], requests)
+            self.assertTrue(await pilot.click('#select-boot'))
+            await self.ready(pilot, lambda: bool(requests))
+            self.assertEqual([(5, 'period', str(START), str(END), omitted, True)], requests)
 
     async def test_history_event_opens_original_message_and_selected_period_without_forcing_boot(self):
         history=incidents(OverviewRunner());app=FaultlensApp(initial_collect=False);app.snapshots[4]=history

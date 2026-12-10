@@ -62,6 +62,24 @@ class NetworkInvestigationWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('Measurements',app.screen.entry.detail)
             self.assertIn('packets/s',str(app.screen.entry.detail['Measurements']))
 
+    async def test_conntrack_capacity_opens_timestamped_reads_and_first_check(self):
+        from tests.test_network_investigation import ConntrackSources
+
+        sources = ConntrackSources(['0\n', '90\n', '100\n'], ['100\n'] * 6)
+        app = FaultlensApp(initial_collect=False)
+        app.snapshots[2] = practical(sources, SyntheticRunner(), sample_seconds=.05)
+        async with app.run_test(size=(110, 36)) as pilot:
+            app.select_page(2)
+            await pilot.pause(.01)
+            rows = app.entries[2]
+            position = next(i for i, row in enumerate(rows) if row.kind == 'conntrack_capacity')
+            self.assertEqual('100 / 100 entries (100%)', rows[position].cells[1])
+            app.query_one('#grid-2', DataTable).move_cursor(row=position)
+            await pilot.press('enter')
+            self.assertIsInstance(app.screen, DetailDialog)
+            self.assertEqual(3, len(app.screen.entry.detail['Recent reads']))
+            self.assertIn('table-full messages', app.screen.entry.detail['What you can do'][0])
+
     async def test_unavailable_owner_source_explains_parser_failure_without_marking_routes_partial(self):
         runner=SyntheticRunner();runner.results[Command.SOCKETS]=Result('completed','',0)
         runner.results[Command.SOCKET_OWNERS]=Result('completed','unsupported',0)

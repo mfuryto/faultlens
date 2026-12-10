@@ -13,8 +13,11 @@ CONTEXT_INTERVALS = 2
 MATCH_PERCENT = 75
 MAX_WINDOW_S = 3600
 MAX_SHIFT_S = 300
+INGRESS_COUNTERS = {'tcp_passive_opens': 'TCP passive opens', 'udp_in_datagrams': 'received UDP datagrams'}
+MIN_VOLUME_EVENTS = 20
 LIMIT = ('Matching uses active process names and counts before the measured intervals. '
-         'Process names cannot verify service identity, request volume, workload equivalence or cause. '
+         'When available, host-wide TCP and UDP counters rule out large differences in incoming activity. '
+         'These counts cannot establish application request volume, workload equivalence or cause. '
          'Recording host and boot identity remain unverified.')
 
 
@@ -31,6 +34,32 @@ def workload(history):
             return Counter()
         mix.update(active)
     return mix
+
+
+def ingress_counts(context):
+    """Count only fields present throughout the same contiguous reference context."""
+    if len(context) != CONTEXT_INTERVALS:
+        return {}
+    snapshots = [(sample.get('extended') or {}).get('network_protocols') or {} for sample in context]
+    result = {}
+    for field in INGRESS_COUNTERS:
+        values = [snapshot.get(field) for snapshot in snapshots]
+        if all(type(value) is int and value >= 0 for value in values):
+            result[field] = sum(values)
+    return result
+
+
+def compare_ingress(expected, observed):
+    comparisons = {}
+    for field in INGRESS_COUNTERS:
+        if field not in expected or field not in observed:
+            continue
+        left, right = expected[field], observed[field]
+        largest = max(left, right)
+        if largest >= MIN_VOLUME_EVENTS:
+            comparisons[field] = {'incident': left, 'reference': right,
+                                  'comparable': 2 * min(left, right) >= largest}
+    return comparisons
 
 
 def local_timestamp(wall_time):
@@ -78,7 +107,7 @@ def same_configuration(target, sample):
                ('recorded_hostname', 'logical_cpus', 'interval_s', 'memory_total_bytes', 'swap_total_bytes'))
 
 
-def match_day(values, target, expected, start, center, end):
+def match_day(values, target, expected, expected_ingress, start, center, end):
     shift = end - center
     for index, sample in enumerate(values):
         if abs(sample['timestamp_s'] - center) > shift or sample['since_boot'] or not same_configuration(target, sample):
@@ -93,7 +122,8 @@ def match_day(values, target, expected, start, center, end):
             overlap = shared.total()
             population = (expected | found).total()
             if overlap * 100 >= MATCH_PERCENT * population:
-                yield index, round(100 * overlap / population), len(shared)
+                ingress = compare_ingress(expected_ingress, ingress_counts(context))
+                yield index, round(100 * overlap / population), len(shared), ingress
 
 
 def match_cgroup_day(values, target, expected, center, end, paths):
@@ -128,6 +158,7 @@ def evaluate_days(source, read):
     interval = target['interval_s']
     context = preceding(retained, index)[:CONTEXT_INTERVALS]
     expected = workload(context) if all(same_configuration(target, previous) for previous in context) else Counter()
+    expected_ingress = ingress_counts(context) if expected else {}
     target_groups = service_groups(target, context[0] if context else None)
     cgroup_paths = {group['root'] for group in target_groups.values() if group['root'] and group['direct']}
     timestamp = target['timestamp_s']
@@ -191,17 +222,27 @@ def evaluate_days(source, read):
                 break
         if 'state' in day:
             continue
-        selected = (min(match_day(values, target, expected, start, center, end), default=None,
-                        key=lambda item: (abs(values[item[0]]['timestamp_s'] - center), -item[1], item[0]))
-                    if expected else None)
+        selected = rejected = None
+        if expected:
+            matches = sorted(match_day(values, target, expected, expected_ingress, start, center, end),
+                             key=lambda item: (abs(values[item[0]]['timestamp_s'] - center), -item[1], item[0]))
+            for match in matches:
+                if all(row['comparable'] for row in match[3].values()):
+                    selected = match
+                    break
+                if rejected is None:
+                    rejected = match
         if selected is not None:
-            candidate, similarity, shared_names = selected
+            candidate, similarity, shared_names, ingress = selected
             sample = values[candidate]
             stamp = sample['timestamp_s']
             day.update(state='Matched', timestamp_s=stamp, process_match_percent=similarity,
-                       shared_process_names=shared_names)
+                       shared_process_names=shared_names, ingress_comparison=ingress)
             matched.append(sample)
             days[stamp] = day
+        elif rejected is not None:
+            day.update(state='Recorded ingress volume differs', ingress_comparison=rejected[3])
+            continue
         elif cgroup_paths:
             candidate = match_cgroup_day(values, target, expected, center, end, cgroup_paths)
             if candidate is not None:

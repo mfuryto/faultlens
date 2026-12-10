@@ -53,7 +53,7 @@ class InvestigationFlowTests(unittest.TestCase):
     def test_empty_unavailable_and_capped_queries_have_different_signal_explanations(self):
         empty=collect(Runner([]),mode='period',since_us=START,until_us=END)
         self.assertTrue(any(row.cells[0]=='No retained review signal established' for row in signals(empty,Settings())))
-        runner=Runner([]);runner.fail={None,'kernel_warnings','systemd_events'}
+        runner=Runner([]);runner.fail={None,'kernel_warnings','systemd_events','resolver_events'}
         unavailable=collect(runner,mode='period',since_us=START,until_us=END)
         self.assertTrue(any(row.cells[0]=='Signals could not be assessed' for row in signals(unavailable,Settings())))
         self.assertIn('No retained query state',availability('search_ssh',{5:empty}))

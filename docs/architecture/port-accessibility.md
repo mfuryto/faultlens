@@ -167,3 +167,33 @@ proof of live traffic or future policy.
 References: [nft verdict semantics](https://netfilter.org/projects/nftables/manpage.html),
 [Linux protocol families](https://github.com/torvalds/linux/blob/master/include/uapi/linux/netfilter.h)
 and [conntrack states](https://github.com/torvalds/linux/blob/master/include/uapi/linux/netfilter/nf_conntrack_common.h).
+
+## Compare filter chains by conntrack state
+
+Open **Ports → Simulate** and select a local JSON file. The same file works
+with `faultlens ports --simulate FILE`. Enable `compare_filter_states` to see
+the verdict and ordered chain path for `new`, `established`, `related`,
+`invalid` and `untracked`. An empty `edits` list inspects the captured rules.
+
+```json
+{
+  "compare_filter_states": true,
+  "flows": [{"name":"SSH", "path":"input", "protocol":"tcp", "port":22,
+             "destination":"192.0.2.1", "source":"198.51.100.8", "interface":"eth0"}],
+  "edits": []
+}
+```
+
+Supply the packet as it would appear at INPUT, FORWARD or OUTPUT for the
+state comparison. For example, use the translated destination and port when
+examining the FORWARD filter after DNAT. Filters can use a supplied `mark` and
+FORWARD can use `egress_interface`. Optional edits with an `accept`, `drop`
+or `reject` can constrain the verdict with `"states": ["established", "related"]`.
+
+The detail view names the chain, its priority, matched rule handles, jumps,
+returns and any default policy used. The comparison assumes each conntrack
+state in turn. It does not read live conntrack entries or verify application
+access. Tied priorities, missing packet attributes and an encountered action
+that needs unmodeled state or packet changes stop the walk with an explanation.
+The normal new-flow simulation still reports its routing, NAT and reply model
+separately.

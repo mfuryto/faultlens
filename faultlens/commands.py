@@ -1,5 +1,6 @@
 """A fixed read-only command catalog with bounded output and execution time."""
 from dataclasses import dataclass
+from contextlib import contextmanager
 from enum import Enum
 from ipaddress import ip_address
 import os
@@ -12,12 +13,21 @@ import sys
 from datetime import datetime, timezone
 import subprocess
 import time
+import json
+from urllib.parse import urlencode
 
 from .journal import APPLICATION_FIELDS, CONTAINER_FIELDS, MANAGER_RELOAD_MESSAGES, MAX_REALTIME_US, PODMAN_EXECUTABLES, SYSTEMD_EVENT_IDS, SHUTDOWN_REQUEST, SYSTEMD_FIELDS, UNIT_OOM_KILL, validate_window
 
 JOURNAL_OUTPUT_FIELDS = '--output-fields='+','.join((
-    'MESSAGE','MESSAGE_ID','ERRNO','_TRANSPORT','_PID','_COMM','_UID','PRIORITY','_BOOT_ID','_KERNEL_DEVICE','_HOSTNAME','_SYSTEMD_CGROUP',*SYSTEMD_FIELDS,*CONTAINER_FIELDS,*APPLICATION_FIELDS,
+    'MESSAGE','MESSAGE_ID','ERRNO','_TRANSPORT','_PID','_COMM','_UID','PRIORITY','_BOOT_ID','_KERNEL_DEVICE','_HOSTNAME','_SYSTEMD_CGROUP','_SYSTEMD_USER_UNIT',*SYSTEMD_FIELDS,*CONTAINER_FIELDS,*APPLICATION_FIELDS,
 ))
+DOCKER_NETWORK_EVENT_FORMAT = ('{"Type":{{json .Type}},"Action":{{json .Action}},'
+                               '"ID":{{json .Actor.ID}},"Container":{{json (index .Actor.Attributes "container")}},'
+                               '"TimeNano":{{.TimeNano}}}')
+DOCKER_EVENT_LINE_LIMIT = 4096
+DOCKER_NETWORK_EVENT_FILTERS = ('type=network', 'type=container', 'type=daemon', 'event=connect', 'event=disconnect',
+                                'event=update', 'event=destroy', 'event=remove', 'event=start', 'event=stop',
+                                'event=restart', 'event=die', 'event=reload')
 
 
 class Command(Enum):
@@ -114,6 +124,12 @@ EVENT_FILTERS = {
                        *('MESSAGE_ID='+value for value in (*SYSTEMD_EVENT_IDS,SHUTDOWN_REQUEST,UNIT_OOM_KILL)),
                        '+', '_PID=1', '_COMM=systemd', '_UID=0',
                        *('MESSAGE='+message for message in MANAGER_RELOAD_MESSAGES)),
+    'resolver_events': ('_SYSTEMD_UNIT=systemd-resolved.service', '+', '_PID=1', '_UID=0', '_COMM=systemd',
+                        'UNIT=systemd-resolved.service'),
+    'docker_dns_events': (r'--grep=\[resolver\] failed to query external DNS server',
+                          '_SYSTEMD_UNIT=docker.service', '_COMM=dockerd', '_UID=0', '_TRANSPORT=stdout'),
+    'docker_lifecycle_journal': (r'--grep=^FAULTLENS_DOCKER_EVENT ', '_TRANSPORT=stdout',
+                                 '_SYSTEMD_USER_UNIT=faultlens-docker-event-journal.service'),
     'podman_events': ('_TRANSPORT=journal', '_COMM=podman', 'SYSLOG_IDENTIFIER=podman',
                       *('_EXE='+path for path in PODMAN_EXECUTABLES), 'PODMAN_TYPE=container',
                       'PODMAN_EVENT=start', 'PODMAN_EVENT=stop', 'PODMAN_EVENT=restart', 'PODMAN_EVENT=died'),
@@ -121,13 +137,14 @@ EVENT_FILTERS = {
     'firewall_events': ('_TRANSPORT=kernel',),
 }
 TOOLS = ("free", "df", "systemctl", "journalctl", "systemd-analyze", "atop", "ss", "who", "loginctl", "ip", "bridge", "busctl", "git", "docker",
-         'nft','iptables-save','ip6tables-save','iptables','ip6tables','ufw','fail2ban-client','bpftrace','systemd-run')
+         'nft','iptables-save','ip6tables-save','iptables','ip6tables','ufw','fail2ban-client','bpftrace','systemd-run','sadf','smartctl','curl')
 TOOL_PURPOSES = {
     **{name:'Optional: inspect existing local firewall/Fail2ban state with firewall; no changes or probes.'
        for name in ('nft','iptables-save','ip6tables-save','iptables','ip6tables','ufw','fail2ban-client')},
     "busctl": "Optional: read existing Firewalld zone context with D-Bus activation disabled.",
     "bridge": "Optional: read local bridge ports, VLAN membership and forwarding entries for firewall simulation.",
     "docker": "Optional: read recent container lifecycle events from the local Docker engine in Investigate.",
+    "curl": "Optional: read container metadata over a fixed local Docker or Podman Unix socket in Investigate.",
     "git": "Optional: read tracked paths from existing local etckeeper Git history in Investigate.",
     "ip": "Optional: read numeric local addresses/link state and route tables in network context; no route lookup/probe or configuration write.",
     "loginctl": "Optional: inspect existing local logind sessions in System/status; never starts or controls sessions/services.",
@@ -141,6 +158,8 @@ TOOL_PURPOSES = {
     "journalctl": "Feature dependency: visible boot history and journal incident analysis.",
     "systemd-analyze": "Optional: explicit journald configuration in check --history; uses cat-config; availability and output compatibility are checked at collection time.",
     "atop": "Optional: replay only when diagnose --atop-date is requested; historical samples require existing recordings.",
+    "sadf": "Optional: replay existing Sysstat recordings with investigate --sysstat-history.",
+    "smartctl": "Optional: explicitly requested health data from one native disk.",
 }
 DIRECTORIES = ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
 ENVIRONMENT = {"PATH": "/usr/bin:/usr/sbin:/bin:/sbin", "LANG": "C", "LC_ALL": "C",
@@ -150,6 +169,9 @@ SERVICE_PROPERTIES = ('Id', 'Description', 'LoadState', 'ActiveState', 'SubState
                       'InvocationID', 'FragmentPath')
 HTTP_SERVICE_PROPERTIES = ('Id', 'ActiveState', 'ControlGroup', 'MainPID', 'InvocationID',
                            'InactiveExitTimestampMonotonic', 'ExecMainStartTimestampMonotonic')
+CONTAINER_UNIT_PROPERTIES = ('Id', 'LoadState', 'ActiveState', 'InvocationID', 'NeedDaemonReload',
+                             'FragmentPath', 'SourcePath', 'WorkingDirectory', 'User', 'MainPID',
+                             'InactiveExitTimestampMonotonic', 'RootDirectory', 'RootImage')
 HTTP_WORKER_JOURNAL_ROWS = 32
 HTTP_PROBE_JOURNAL_ROWS = 8
 HTTP_PROBE_FIELD = 'FAULTLENS_HTTP_PROBE_ID'
@@ -192,13 +214,15 @@ def trusted_tool(name: str) -> str | None:
     return None
 
 
-def _capture(argv: list[str], timeout: float = 2.0, limit: int = 262144, pass_fds=(), end_when=None, graceful=False, utc=False, invocation_name=None, git_readonly=False) -> Result:
+def _capture(argv: list[str], timeout: float = 2.0, limit: int = 262144, pass_fds=(), end_when=None, graceful=False, utc=False, invocation_name=None, git_readonly=False, user_runtime=False) -> Result:
     """Drain both pipes without communicate's unbounded in-memory buffering."""
     if invocation_name is not None and (not isinstance(invocation_name,str) or invocation_name not in {'iptables','ip6tables','iptables-save','ip6tables-save'}):raise ValueError('Invalid invocation name')
     options={'executable':argv[0]} if invocation_name is not None else {}
     environment = dict(ENVIRONMENT)
     if utc:
         environment['TZ'] = 'UTC'
+    if user_runtime:
+        environment['XDG_RUNTIME_DIR'] = f'/run/user/{os.geteuid()}'
     if git_readonly:
         environment.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
                            GIT_NO_LAZY_FETCH='1', GIT_OPTIONAL_LOCKS='0',
@@ -256,6 +280,45 @@ def _capture(argv: list[str], timeout: float = 2.0, limit: int = 262144, pass_fd
 
 
 class CommandRunner:
+    def read_docker_recorder_state(self):
+        executable = trusted_tool('systemctl')
+        if executable is None:
+            return Result('missing')
+        runtime = Path(f'/run/user/{os.geteuid()}')
+        try:
+            metadata = runtime.lstat()
+            if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022:
+                return Result('unavailable')
+            return _capture([executable, '--user', '--no-pager', '--no-ask-password', 'show', '--all',
+                             '--property=Id,LoadState,ActiveState,UnitFileState,Result,ExecMainStartTimestampMonotonic',
+                             'faultlens-docker-network.timer', 'faultlens-docker-network.service',
+                             'faultlens-docker-network-watch.service'],
+                            timeout=0.6, limit=4096, user_runtime=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Result('unavailable')
+
+    def read_device_health(self, device) -> Result:
+        from .device_health import pin_device
+
+        executable = trusted_tool('smartctl')
+        if executable is None:
+            return Result('missing')
+        descriptor = None
+        try:
+            descriptor = pin_device(device)
+            standby = ['-n', 'standby,3,5'] if device.protocol == 'ata' else []
+            return _capture([executable, '-j', '-d', device.protocol, *standby, '-H', '-A',
+                             f'/proc/self/fd/{descriptor}'], timeout=4, limit=65536, pass_fds=(descriptor,))
+        except PermissionError:
+            return Result('permission_denied')
+        except ValueError:
+            return Result('device_changed')
+        except (OSError, subprocess.SubprocessError):
+            return Result('unavailable')
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
     def read_proxy_settings(self, interfaces):
         """Read a fixed set of bounded per-link and global network sysctls."""
         import json
@@ -338,6 +401,55 @@ class CommandRunner:
                                         query='podman_events', system=system)
 
     def read_docker_events(self, since_us, until_us):
+        template = ('{"Type":{{json .Type}},"Action":{{json .Action}},'
+                    '"ID":{{json .Actor.ID}},"Name":{{json (index .Actor.Attributes "name")}},'
+                    '"TimeNano":{{.TimeNano}}}')
+        return self._read_docker_events(since_us, until_us, template, ('type=container', 'event=start', 'event=stop',
+                                                                      'event=restart', 'event=die'))
+
+    def read_docker_network_events(self, since_us, until_us):
+        return self._read_docker_events(since_us, until_us, DOCKER_NETWORK_EVENT_FORMAT, DOCKER_NETWORK_EVENT_FILTERS)
+
+    def read_docker_network_assignments(self):
+        return self._container_get('Docker', 0, '/containers/json')
+
+    @contextmanager
+    def stream_docker_network_events(self, *, since_us=None, lifecycle=False):
+        validate_window(since_us=since_us)
+        executable = trusted_tool('docker')
+        if executable is None:
+            raise OSError('Docker client is unavailable')
+        endpoint = Path('/run/docker.sock').lstat()
+        if not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != 0:
+            raise OSError('Local Docker socket is unavailable')
+        filters = DOCKER_NETWORK_EVENT_FILTERS if lifecycle else (
+            'type=network', 'type=container', 'event=connect', 'event=disconnect', 'event=start', 'event=die')
+        args = [executable, '--config=/dev/null', '--host=unix:///run/docker.sock', 'events', '--filter=scope=local',
+                *('--filter='+value for value in filters), '--format='+DOCKER_NETWORK_EVENT_FORMAT]
+        if since_us is not None:
+            args.append(f'--since={since_us // 1000000}.{since_us % 1000000:06d}')
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   shell=False, env=ENVIRONMENT, cwd='/', start_new_session=True)
+
+        def lines():
+            while raw := process.stdout.readline(DOCKER_EVENT_LINE_LIMIT + 1):
+                if len(raw) > DOCKER_EVENT_LINE_LIMIT or not raw.endswith(b'\n'):
+                    raise ValueError('Invalid Docker event frame')
+                yield raw.decode('utf-8', errors='strict')
+
+        try:
+            yield lines()
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=1)
+            finally:
+                process.stdout.close()
+
+    def _read_docker_events(self, since_us, until_us, template, filters):
         validate_window(since_us, until_us)
         if since_us is None or until_us is None:
             raise ValueError('Docker history requires both time boundaries')
@@ -352,16 +464,63 @@ class CommandRunner:
             executable = trusted_tool('docker')
             if executable is None:
                 return Result('missing')
-            template = ('{"Type":{{json .Type}},"Action":{{json .Action}},'
-                        '"ID":{{json .Actor.ID}},"Name":{{json (index .Actor.Attributes "name")}},'
-                        '"TimeNano":{{.TimeNano}}}')
             since = f'{since_us // 1000000}.{since_us % 1000000:06d}'
             until = f'{until_us // 1000000}.{until_us % 1000000:06d}'
             return _capture([executable, '--config=/dev/null', '--host=unix:///run/docker.sock',
-                             'events', '--since='+since, '--until='+until, '--filter=type=container',
-                             '--filter=scope=local', '--filter=event=start', '--filter=event=stop',
-                             '--filter=event=restart', '--filter=event=die', '--format='+template],
+                             'events', '--since='+since, '--until='+until, '--filter=scope=local',
+                             *('--filter='+value for value in filters), '--format='+template],
                             timeout=1.5)
+        except FileNotFoundError:
+            return Result('missing_socket')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Result('unavailable')
+
+    def read_container_metadata(self, runtime, reference, owner):
+        if (runtime not in {'Docker', 'Podman'} or not isinstance(reference, str)
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', reference)
+                or type(owner) is not int or not 0 <= owner < 2**32-1):
+            raise ValueError('Invalid local container lookup')
+        return self._container_get(runtime, owner, f'/containers/{reference}/json')
+
+    def read_compose_containers(self, project, service, directory=None):
+        if ((project and (not isinstance(project, str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,127}', project)))
+                or (service and (not isinstance(service, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', service)))):
+            raise ValueError('Invalid Compose labels')
+        if project:
+            labels = [f'com.docker.compose.project={project}']
+        else:
+            if not isinstance(directory, str) or not re.fullmatch(r'/[A-Za-z0-9_.@/-]{1,254}', directory):
+                raise ValueError('A literal Compose project directory is required')
+            labels = [f'com.docker.compose.project.working_dir={directory}']
+        if service:
+            labels.append(f'com.docker.compose.service={service}')
+        query = urlencode({'filters': json.dumps({'label': labels, 'status': ['running']}, separators=(',', ':'))})
+        return self._container_get('Docker', 0, f'/containers/json?{query}')
+
+    def _container_get(self, runtime, owner, resource):
+        if runtime == 'Docker':
+            endpoint, socket_owner = Path('/run/docker.sock'), 0
+        elif owner:
+            endpoint, socket_owner = Path(f'/run/user/{owner}/podman/podman.sock'), owner
+        else:
+            endpoint, socket_owner = Path('/run/podman/podman.sock'), 0
+        try:
+            for parent in endpoint.parents:
+                meta = parent.lstat()
+                if not stat.S_ISDIR(meta.st_mode) or meta.st_uid not in {0, socket_owner} or meta.st_mode & 0o022:
+                    return Result('unsupported_socket')
+            meta = endpoint.lstat()
+            if not stat.S_ISSOCK(meta.st_mode) or meta.st_uid != socket_owner or meta.st_mode & 0o002:
+                return Result('unsupported_socket')
+            executable = trusted_tool('curl')
+            if executable is None:
+                return Result('missing')
+            args = [executable, '--disable', '--silent', '--fail', '--noproxy', '*', '--proto', '=http',
+                    '--unix-socket', str(endpoint), '--max-time', '0.7', '--max-filesize', '262144', '--url']
+            response = _capture(args + [f'http://localhost/v1.40{resource}'], timeout=1, limit=262144)
+            if runtime == 'Docker' and response.state == 'completed' and response.returncode == 22:
+                return _capture(args + [f'http://localhost/v1.44{resource}'], timeout=1, limit=262144)
+            return response
         except FileNotFoundError:
             return Result('missing_socket')
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -429,6 +588,34 @@ class CommandRunner:
 
     def read_http_service(self, unit):
         return self._read_service_properties(unit, HTTP_SERVICE_PROPERTIES, timeout=0.5, limit=8192)
+
+    def read_container_unit(self, unit):
+        return self._read_service_properties(unit, CONTAINER_UNIT_PROPERTIES, timeout=0.5, limit=8192)
+
+    def read_active_service_units(self):
+        executable = trusted_tool('systemctl')
+        if executable is None:
+            return Result('missing')
+        try:
+            return _capture([executable, '--system', '--no-pager', '--no-ask-password', '--plain', '--full',
+                             '--no-legend', '--type=service', '--state=active', 'list-units'], timeout=0.8, limit=65536)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Result('unavailable')
+
+    def read_container_exec(self, unit):
+        validate_service_unit(unit)
+        executable = trusted_tool('busctl')
+        if executable is None:
+            return Result('missing')
+        escaped = ''.join(chr(byte) if (65 <= byte <= 90 or 97 <= byte <= 122 or index and 48 <= byte <= 57)
+                          else f'_{byte:02x}' for index, byte in enumerate(unit.encode('ascii')))
+        try:
+            return _capture([executable, '--system', '--no-pager', '--auto-start=no', '--allow-interactive-authorization=no',
+                             '--json=short', 'get-property', 'org.freedesktop.systemd1',
+                             '/org/freedesktop/systemd1/unit/'+escaped, 'org.freedesktop.systemd1.Service', 'ExecStart'],
+                            timeout=0.5, limit=32768)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Result('unavailable')
 
     def read_http_worker_identity(self, unit, pid, boot_id):
         validate_service_unit(unit)
@@ -498,6 +685,35 @@ class CommandRunner:
 
     def read_atop(self, date: str, start: int, end: int) -> Result:
         return self._read_atop(date, start, end, extended=False)
+
+    def read_sysstat(self, date: str, start: int, end: int) -> Result:
+        from .recordings import open_sysstat_recording, recording_date
+        from .sysstat_history import MAX_BYTES, PRELUDE_SECONDS, WINDOW_SECONDS
+
+        recording_date(date)
+        if (type(start) is not int or type(end) is not int or not 0 <= start <= end
+                or end - start > WINDOW_SECONDS + PRELUDE_SECONDS or start // 86400 != end // 86400):
+            raise ValueError('Invalid Sysstat replay window')
+        executable = trusted_tool('sadf')
+        if executable is None:
+            return Result('missing')
+        descriptor = None
+        try:
+            first, last = (datetime.fromtimestamp(value, timezone.utc).strftime('%H:%M:%S')
+                           for value in (start, end))
+            descriptor = open_sysstat_recording(date)
+            return _capture([executable, '-j', '-s', first, '-e', last, f'/proc/self/fd/{descriptor}',
+                             '--', '-u', '-r', '-S', '-W', '-d', '-n', 'DEV,EDEV', '-q', 'PSI'],
+                            timeout=2.5, limit=MAX_BYTES, pass_fds=(descriptor,), utc=True)
+        except FileNotFoundError:
+            return Result('recording_missing')
+        except PermissionError:
+            return Result('permission_denied')
+        except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+            return Result('unavailable')
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
 
     def read_atop_extended(self, date: str, start: int, end: int) -> Result:
         return self._read_atop(date, start, end, extended=True)

@@ -9,5 +9,6 @@ Homepage: https://github.com/mfuryto/faultlens
 Installed-Size: @SIZE@
 Description: local read-only Linux diagnostics and incident investigation
  CLI and terminal workspace with bounded local evidence collection.
- Includes the reviewed private Python frontend dependencies. No telemetry,
- daemon, automatic recording, privilege changes or cloud service is installed.
+ Includes the reviewed private Python frontend dependencies and an optional
+ Docker recording user timer and event watcher. Recording requires explicit activation. No
+ telemetry, daemon, privilege changes or cloud service is installed.

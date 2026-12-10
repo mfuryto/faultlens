@@ -78,7 +78,7 @@ class WorkflowTests(unittest.TestCase):
     def test_unavailable_empty_and_independent_search_findings_are_distinct(self):
         runner=Runner([]);data=collect(runner,mode='period',since_us=START,until_us=END)
         self.assertEqual('available',data['state']);self.assertIn('returned no records',story(data)['answer'])
-        runner.fail={None,'kernel_warnings','systemd_events'}
+        runner.fail={None,'kernel_warnings','systemd_events','resolver_events'}
         data=collect(runner,mode='period',since_us=START,until_us=END)
         self.assertIn('could not be assessed',story(data)['answer']);self.assertNotIn('No supported fault',story(data)['answer'])
         runner=Runner();runner.fail={None}
@@ -161,7 +161,7 @@ class WorkflowTests(unittest.TestCase):
 
         class MetadataRunner(Runner):
             def read_journal_window(self,start,end,*,boot_id=None,query=None,system=False):
-                rows={None:(oom,manager),'kernel_warnings':(oom,),'systemd_events':(manager,)}[query]
+                rows={None:(oom,manager),'kernel_warnings':(oom,),'systemd_events':(manager,),'resolver_events':()}[query]
                 return Result('completed','\n'.join(map(json.dumps,rows)),0)
 
         output=io.StringIO()

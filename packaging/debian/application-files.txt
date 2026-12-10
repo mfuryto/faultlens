@@ -11,10 +11,22 @@ faultlens/cli.py
 faultlens/collectors.py
 faultlens/commands.py
 faultlens/configuration_history.py
+faultlens/configured_container.py
+faultlens/conntrack_capacity.py
 faultlens/container_history.py
+faultlens/container_metadata.py
+faultlens/container_workload.py
 faultlens/coverage.py
 faultlens/crash_presentation.py
 faultlens/current_views.py
+faultlens/device_health.py
+faultlens/dns_investigation.py
+faultlens/docker_dns.py
+faultlens/docker_event_journal.py
+faultlens/docker_network_archive.py
+faultlens/docker_network_history.py
+faultlens/docker_network_watch.py
+faultlens/docker_recording_status.py
 faultlens/event_search.py
 faultlens/evidence_links.py
 faultlens/filesystems.py
@@ -45,6 +57,7 @@ faultlens/_http_trace_fixture.py
 faultlens/kernel_history.py
 faultlens/linux.py
 faultlens/local_http.py
+faultlens/local_storage.py
 faultlens/models.py
 faultlens/network.py
 faultlens/network_context.py
@@ -71,6 +84,7 @@ faultlens/recorded_cgroups.py
 faultlens/recording_presentation.py
 faultlens/recordings.py
 faultlens/resource_history.py
+faultlens/resolver_context.py
 faultlens/restart_recovery.py
 faultlens/root_cause.py
 faultlens/security_analysis.py
@@ -88,6 +102,7 @@ faultlens/ssh.py
 faultlens/ssh_presentation.py
 faultlens/ssh_statistics.py
 faultlens/storage_association.py
+faultlens/sysstat_history.py
 faultlens/system_changes.py
 faultlens/systemd_changes.py
 faultlens/system_resource_views.py

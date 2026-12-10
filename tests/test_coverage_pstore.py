@@ -57,6 +57,14 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual([], sample_coverage(samples(sample()))['possible_gaps'])
         self.assertIn('No gaps found does not prove', data['limitations'][1])
 
+    def test_replay_coverage_clips_overlap_without_counting_reset_or_uncovered_edges(self):
+        values = samples(sample() + sample(EPOCH + 40, period=30)
+                         + sample(EPOCH + 90, period=50, reset=True)
+                         + sample(EPOCH + 120, period=50))
+        result = sample_coverage(values, window=(EPOCH + 10, EPOCH + 110))
+        self.assertEqual({'requested_seconds': 100, 'covered_seconds': 50, 'latest_usable_sample_s': EPOCH + 120},
+                         result['replay_window'])
+
     def test_cli_reports_sample_gaps_without_promoting_root_cause(self):
         output = io.StringIO()
         runner = AtopRunner(text=sample() + sample(EPOCH + 90))

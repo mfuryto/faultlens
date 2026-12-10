@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from faultlens.commands import CATALOG,Command,Result
+from faultlens.conntrack_capacity import COUNT, LIMIT, read_summary
 from faultlens.network_context import addresses,routes,owners,collect as context
 from faultlens.network_sampling import practical,sampled
 from faultlens.network_review import live,historical
@@ -19,6 +20,73 @@ from tests.test_firewall import FirewallRunner,TCP,UDP
 from tests.test_incidents import record
 from tests.test_ssh_analysis import FAILED,ssh_record
 from tests.test_security_analysis import history
+
+
+class ConntrackSources(SyntheticNetworkSources):
+    def __init__(self, counts, limits):
+        super().__init__()
+        self.conntrack = {COUNT: iter(counts), LIMIT: iter(limits)}
+
+    def read(self, path, limit=262144):
+        if path not in self.conntrack:
+            return super().read(path, limit)
+        if limit != 32:
+            raise AssertionError('Expected bounded conntrack read')
+        reading = next(self.conntrack[path])
+        if isinstance(reading, Exception):
+            raise reading
+        return reading
+
+
+class ConntrackCapacityTests(unittest.TestCase):
+    def test_reports_capacity_and_retains_earlier_high_read_without_inferring_drops(self):
+        from faultlens.current_views import build
+
+        data = practical(ConntrackSources(['900\n', '1000\n', '40\n'], ['1000\n'] * 6),
+                         SyntheticRunner(), sample_seconds=.05)
+        capacity = data['conntrack_capacity']
+        self.assertEqual('available', capacity['state'])
+        self.assertEqual([90, 100, 4], [row['utilization_percent'] for row in capacity['samples']])
+        self.assertEqual(2, capacity['near_limit_reads'])
+        self.assertEqual(1, capacity['at_limit_reads'])
+        view = build(data)
+        decision = next(row for row in view['rows'] if row.kind == 'conntrack_capacity')
+        self.assertEqual('Review', decision.assessment)
+        self.assertEqual('40 / 1000 entries (4%)', decision.value)
+        self.assertIn('cannot show packet drops', decision.detail['Scope'])
+        self.assertIn('table-full messages', view['next_step'])
+        self.assertEqual('Unknown', data['network_review']['root_cause'])
+
+    def test_distinguishes_invalid_changed_and_denied_readings_from_zero(self):
+        sources = ConntrackSources(['0\n', '12\n', PermissionError()],
+                                  ['100\n', '100\n', '99999\n', '100\n', '0\n', '1\n'])
+        capacity = sampled(sources, sample_seconds=.05)['conntrack_capacity']
+        self.assertEqual('partial', capacity['state'])
+        self.assertEqual('Current occupancy uncertain', capacity['assessment'])
+        self.assertEqual([0, None, None], [row['utilization_percent'] for row in capacity['samples']])
+        self.assertIn('changed during', capacity['samples'][1]['reasons'][0])
+        self.assertIn('denied', capacity['samples'][2]['reasons'][0])
+        self.assertIn('invalid', capacity['samples'][2]['reasons'][1])
+        self.assertEqual(0, capacity['near_limit_reads'])
+        self.assertIn('0 of 1 usable reads', read_summary(capacity))
+        self.assertIn('Reads that could not be assessed: 2', read_summary(capacity))
+
+    def test_changed_limits_between_valid_reads_prevent_repeated_pressure_label(self):
+        sources = ConntrackSources(['90\n', '180\n', '180\n'], ['100\n'] * 2 + ['200\n'] * 4)
+        capacity = sampled(sources, sample_seconds=.05)['conntrack_capacity']
+        self.assertEqual('partial', capacity['state'])
+        self.assertFalse(capacity['comparable_limits'])
+        self.assertEqual('Near the entry limit in the latest read', capacity['assessment'])
+
+    def test_cli_reports_missing_and_repeated_high_capacity_in_context_mode(self):
+        for sources, expected in (
+                (SyntheticNetworkSources(), 'Current occupancy uncertain'),
+                (ConntrackSources(['900\n'] * 3, ['1000\n'] * 6), 'Near the entry limit in all reads')):
+            with self.subTest(expected=expected):
+                output = io.StringIO()
+                self.assertEqual(0, main(['network', '--network-context', '--sample-seconds', '.05'],
+                                         sources=sources, runner=SyntheticRunner(), stdout=output))
+                self.assertIn(expected, output.getvalue())
 
 
 class ContextTests(unittest.TestCase):

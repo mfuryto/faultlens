@@ -282,10 +282,17 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
         argv = ['tui']
     parser = SafeArgumentParser(prog="faultlens", description="Local read-only Linux diagnostics. With no arguments, open the terminal workspace; use explicit commands for scripts.")
     parser.add_argument("--version", action="version", version="Faultlens " + __version__)
-    parser.add_argument("command", nargs="?", choices=("status", "check", "history", "diagnose", "incidents", "network", "security", "tui", "health", "investigate", "service", "ssh", "firewall", "ports", "verify-http-trace"), default="status",
-                        help="Use verify-http-trace to run both local kernel-trace integration cases.")
+    parser.add_argument("command", nargs="?", choices=("status", "check", "history", "diagnose", "incidents", "network", "security", "tui", "health", "investigate", "service", "ssh", "firewall", "ports", "device-health", "resolver-context", "record-docker-network", "watch-docker-network", "journal-docker-events", "verify-http-trace"), default="status",
+                        help="Use record-docker-network for one IP observation or watch-docker-network to record on Docker events.")
     parser.add_argument("--window",choices=("boot","hour","day","period"),help="SSH/firewall log window: boot/hour/day/period; firewall defaults to day, ssh to boot.")
     parser.add_argument('--unit',type=service_unit,help='One literal system .service name to investigate with service; system logs for the current boot or a selected period.')
+    parser.add_argument('--resolver-context', metavar='SERVICE_OR_PID',
+                        help='Read the current resolver configuration of a local service or process (investigate only).')
+    parser.add_argument('--target', metavar='SERVICE_OR_PID', help='Select a service or process with resolver-context.')
+    parser.add_argument('--replica-evidence', help=argparse.SUPPRESS)
+    parser.add_argument('--compose-invocation-evidence', help=argparse.SUPPRESS)
+    parser.add_argument('--device', help='One local native disk name or kernel major:minor ID for device-health.')
+    parser.add_argument('--mount-id', type=int, help='Verify a current mount ID with device-health and a major:minor device ID.')
     parser.add_argument("--details", action="store_true", help="Show technical measurements, references and source limitations.")
     parser.add_argument("--json", action="store_true", help="Emit structured observations to stdout only.")
     parser.add_argument("--sockets", action="store_true", help="Include current TCP/UDP endpoints with network/security; no remote probes (investigate: now mode only).")
@@ -297,6 +304,7 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
     parser.add_argument('--mode',choices=('now','period','before-restart'),help='Primary investigate entry; defaults to now, or period when time boundaries are supplied.')
     parser.add_argument("--atop-date", type=atop_date, help="Opt in to local Atop replay. Diagnose uses the filename date. Investigate chooses dates from its time window.")
     parser.add_argument("--atop-extended", action="store_true", help="Opt in to disk, network and process resource rows; requires --atop-date with investigate/diagnose.")
+    parser.add_argument("--sysstat-history", action="store_true", help="Replay existing Sysstat recordings in the Investigate time window.")
     parser.add_argument("--history", action="store_true", help="Inspect preservation configuration and metadata (check only).")
     parser.add_argument("--pstore", action="store_true", help="Inspect bounded live pstore crash records (investigate/diagnose; no boot attribution).")
     parser.add_argument("--pstore-archive", action="store_true", help="Inspect bounded raw systemd pstore archive records (investigate/diagnose; no boot attribution).")
@@ -316,10 +324,46 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
     parser.add_argument("--include-current", action="store_true", help="Include the current visible boot in incidents selection.")
     parser.add_argument("--show-evidence", action="store_true", help="Show retained original evidence locally (investigate/diagnose/service/ssh).")
     parser.add_argument("--search-firewall", action="store_true", help="Inspect supported kernel firewall reports and bounded packet-pattern indicators (investigate/diagnose).")
-    parser.add_argument('--simulate', metavar='FILE', help='Compare a JSON rule proposal with the current nftables INPUT snapshot (ports only).')
+    parser.add_argument('--simulate', metavar='FILE', help='Compare a JSON proposal with the local nftables snapshot, including optional chain paths by conntrack state (ports only).')
     parser.add_argument('--save-summary', metavar='FILE',
                         help='Save the Investigate summary locally to a new file without raw records.')
     args = parser.parse_args(argv)
+    if args.command == 'journal-docker-events':
+        if argv != ['journal-docker-events']:
+            parser.error('journal-docker-events takes no options.')
+        if (platform or sys.platform) != 'linux':
+            print('Faultlens supports Linux only.', file=stderr)
+            return 1
+        from .docker_event_journal import forward
+
+        return forward(stdout, runner)
+    if args.command == 'watch-docker-network':
+        if argv != ['watch-docker-network']:
+            parser.error('watch-docker-network takes no options.')
+        if (platform or sys.platform) != 'linux':
+            print('Faultlens supports Linux only.', file=stderr)
+            return 1
+        from .docker_network_watch import watch
+
+        return watch(stderr, runner=runner, sources=sources)
+    if args.command == 'record-docker-network':
+        if len(argv) != (2 if args.json else 1) or any(value not in {'record-docker-network', '--json'} for value in argv):
+            parser.error('record-docker-network only accepts --json.')
+        if (platform or sys.platform) != 'linux':
+            print('Faultlens supports Linux only.', file=stderr)
+            return 1
+        from .docker_network_archive import record
+
+        observation = record(runner, sources)
+        recorded = observation['state'] == 'Recorded'
+        if args.json:
+            print(json.dumps(observation, ensure_ascii=True), file=stdout)
+        elif recorded:
+            print(f"Docker IP observation saved. {observation['addresses']} addresses, "
+                  f"{observation['samples_retained']} observations retained.", file=stdout)
+        else:
+            print(observation['reason'], file=stderr)
+        return 0 if recorded else 1
     if args.command == 'verify-http-trace':
         if argv != ['verify-http-trace']:
             parser.error('verify-http-trace takes no options.')
@@ -330,6 +374,22 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
         return run(stdout)
     if args.save_summary and args.command != 'investigate':
         parser.error('--save-summary requires investigate.')
+    if args.resolver_context is not None and args.command != 'investigate':
+        parser.error('--resolver-context requires investigate.')
+    if (args.target is not None and args.command != 'resolver-context' or
+            args.command == 'resolver-context' and args.target is None and args.replica_evidence is None):
+        parser.error('Use resolver-context with --target SERVICE_OR_PID.')
+    if args.replica_evidence is not None and args.command != 'resolver-context':
+        parser.error('--replica-evidence requires resolver-context.')
+    if args.compose_invocation_evidence is not None and args.replica_evidence is None:
+        parser.error('Compose invocation evidence requires a replica journal reference.')
+    target = args.resolver_context if args.command == 'investigate' else args.target
+    if target is not None:
+        from .resolver_context import selector
+        try:
+            selector(target)
+        except ValueError as error:
+            parser.error(str(error))
     if args.simulate is not None and args.command != 'ports':
         parser.error('--simulate requires ports.')
     if args.window is not None and args.command not in {'ssh','firewall'}:parser.error('--window is supported only with ssh or firewall.')
@@ -359,6 +419,19 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
         parser.error("Original journal evidence is supported only with investigate, diagnose, service, ssh, firewall or ports.")
     if args.search_ssh and args.command not in {'diagnose','investigate'}:
         parser.error("SSH journal analysis is supported only with diagnose.")
+    if args.sysstat_history and args.command != 'investigate':
+        parser.error('--sysstat-history requires investigate.')
+    if (args.device is not None) != (args.command == 'device-health'):
+        parser.error('Use device-health with --device and one local disk name or major:minor ID.')
+    if args.mount_id is not None and (args.device is None or ':' not in args.device or not 0 < args.mount_id < 2**64):
+        parser.error('--mount-id requires device-health with a major:minor device ID.')
+    if args.device is not None:
+        from .device_health import validate_selector
+
+        try:
+            validate_selector(args.device)
+        except ValueError as error:
+            parser.error(str(error))
     if args.atop_extended and (args.command not in {'diagnose','investigate'} or args.atop_date is None):
         parser.error("Extended resource context requires diagnose with --atop-date.")
     if (args.boot_count is not None or args.include_current) and args.command != "incidents":
@@ -420,17 +493,27 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
             from .ssh_statistics import collect
             data=collect(runner,sources=sources,window=args.window,since_us=args.since_us,until_us=args.until_us,
                 boot_id=args.boot_id,system_journal=args.system_journal)
+        elif args.command=='device-health':
+            from .device_health import collect
+            data = collect(args.device, runner, mount_id=args.mount_id)
         elif args.command=='service':
             from .service import collect
             data=collect(args.unit,runner,since_us=args.since_us,until_us=args.until_us,boot_id=args.boot_id)
+        elif args.command == 'resolver-context':
+            from .resolver_context import collect, parse_replica_evidence
+
+            data = report('resolver-context', [])
+            options = {'replica': parse_replica_evidence(args.replica_evidence, args.compose_invocation_evidence)} if args.replica_evidence is not None else {}
+            data['resolver_context'] = collect(args.target, sources=sources, runner=runner, **options)
         elif args.command=='investigate':
             from .workflows import collect
             data=collect(runner,sources=sources,mode=args.mode,boot_index=args.boot,boot_id=args.boot_id,
                 since_us=args.since_us,until_us=args.until_us,system_journal=args.system_journal,
                 search_events=not args.no_search_events,search_ssh=args.search_ssh,search_firewall=args.search_firewall,
                 sample_seconds=args.sample_seconds,sockets=args.sockets,network_context=args.network_context,atop_date=args.atop_date,
-                atop_extended=args.atop_extended,pstore=args.pstore,pstore_archive=args.pstore_archive,
-                pstore_collector=pstore_collector,pstore_archive_collector=pstore_archive_collector)
+                atop_extended=args.atop_extended,sysstat_history=args.sysstat_history,pstore=args.pstore,pstore_archive=args.pstore_archive,
+                pstore_collector=pstore_collector,pstore_archive_collector=pstore_archive_collector,
+                resolver_target=args.resolver_context)
         elif args.command in {'network', 'security'}:
             from .network import collect
             if args.network_context:
@@ -493,6 +576,16 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
         elif args.command=='service':
             from .service import render
             render(data,stdout,details=args.details)
+        elif args.command=='device-health':
+            from .device_health import detail
+            from .workspace import detail_text
+
+            print(detail_text(detail(data)), file=stdout)
+        elif args.command == 'resolver-context':
+            from .resolver_context import detail
+            from .workspace import detail_text
+
+            print(detail_text(detail(data['resolver_context'])), file=stdout)
         elif not (args.details or args.show_evidence):
             from .presentation import render
             render(data,stdout)

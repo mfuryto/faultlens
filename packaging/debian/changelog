@@ -1,3 +1,10 @@
+faultlens (1.5.0) stable; urgency=medium
+
+  * Add retained Docker DNS attribution and recording coverage to Investigate.
+  * Show the first recommended check for DNS findings in the terminal UI.
+
+ -- FaultLens maintainers <34251082+mfuryto@users.noreply.github.com>  Thu, 10 Dec 2026 00:00:00 +0100
+
 faultlens (1.4.2) stable; urgency=medium
 
   * Recognize the normal bpftrace shutdown output after a complete HTTP trace.

@@ -13,7 +13,7 @@ PAGES = ('System Overview', 'System Health', 'Network Status', 'Incident Signals
 SETTING_KEYS = ('boot_selector', 'system_journal', 'sample_seconds', 'boot_count',
                 'include_current', 'preservation', 'sockets', 'search_events',
                 'search_ssh', 'search_firewall', 'atop_date', 'atop_extended',
-                'pstore', 'pstore_archive', 'since_us', 'until_us', 'investigation_mode')
+                'pstore', 'pstore_archive', 'since_us', 'until_us', 'investigation_mode', 'sysstat_history')
 
 
 SETTING_NAMES = dict(zip(SETTING_KEYS, ('Optional boot filter (index or ID)', 'Use accessible system journals',
@@ -21,7 +21,7 @@ SETTING_NAMES = dict(zip(SETTING_KEYS, ('Optional boot filter (index or ID)', 'U
     'Check recording/retention setup', 'Include socket endpoints', 'Search kernel/service events',
     'Search SSH events', 'Search firewall events', 'Atop recording date (YYYYMMDD)',
     'Extended recorded measurements', 'Read live crash evidence', 'Read archived crash evidence',
-    'Incident start (date/time)', 'Incident end (date/time)', 'Investigation entry')))
+    'Incident start (date/time)', 'Incident end (date/time)', 'Investigation entry', 'Replay Sysstat history')))
 VIEW_NAMES = {'findings':'Explained findings', 'timeline':'Recorded event timeline',
     'reconstruction':'What the retained chronology shows', 'journal_records':'Original journal records',
     'security_analysis':'Security indicators and their limits', 'ssh_analysis':'SSH authentication evidence',
@@ -66,6 +66,7 @@ class Settings:
     since_us: str = ''
     until_us: str = ''
     investigation_mode: str = ''
+    sysstat_history: bool = False
 
     @classmethod
     def administrator_defaults(cls, *, sample_seconds=0.1):
@@ -481,5 +482,5 @@ def investigation_options(settings):
         'system_journal':settings.system_journal,'search_events':settings.search_events,
         'search_ssh':settings.search_ssh,'search_firewall':settings.search_firewall,
         'sample_seconds':settings.sample_seconds,'sockets':settings.sockets,
-        'atop_date':settings.atop_date or None,'atop_extended':settings.atop_extended,
+        'atop_date':settings.atop_date or None,'atop_extended':settings.atop_extended,'sysstat_history':settings.sysstat_history,
         'pstore':settings.pstore,'pstore_archive':settings.pstore_archive}

@@ -8,7 +8,8 @@ MODES={'status','health','check','history','diagnose','diagnose-atop','check-his
        'diagnose-pstore-archive','diagnose-stalls','diagnose-clock','diagnose-system','diagnose-events',
        'diagnose-review','diagnose-overlay','diagnose-journal-loss','incidents','diagnose-integrated',
        'diagnose-extended','network','security','diagnose-ssh','diagnose-firewall','network-sockets',
-       'phase3-security','tui-status','tui-diagnostic','tui-health'}
+       'phase3-security','ssh-statistics','tui-ssh','firewall-state','tui-firewall','ports','tui-ports',
+       'tui-status','tui-diagnostic','tui-health'}
 
 
 def number(value):

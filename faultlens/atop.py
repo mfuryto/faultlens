@@ -263,7 +263,8 @@ def attach(data: dict, records, runner, date: str, *, extended=False, inquiry_wi
         value['sample_index']=index
     partial=any(item['state']!='available' for item in output.get('recordings',[]))
     output.update(state='partial' if partial else 'available',samples=values,
-                  coverage=sample_coverage(values),output_sha256=digest.hexdigest())
+                  coverage=sample_coverage(values, window=(start, end) if inquiry_window is not None else None),
+                  output_sha256=digest.hexdigest())
     for index, finding in enumerate(data['findings']):
         event = finding['evidence'][0]['realtime_us']
         if inquiry_window is not None and not start_us<=event<=end_us:

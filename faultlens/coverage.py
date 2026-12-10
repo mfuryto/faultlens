@@ -17,7 +17,7 @@ def date_gaps(dates):
             'assessment': 'Possible gaps between observed filename dates only; no inference outside their range.'}
 
 
-def sample_coverage(values):
+def sample_coverage(values, *, window=None):
     if len(values) > 256:
         raise ValueError('Sample coverage limit')
     gaps, overlaps, resets = [], 0, 0
@@ -35,8 +35,27 @@ def sample_coverage(values):
                          'duration_s': start - previous['timestamp_s'], 'confidence': 'Possible'})
         elif start < previous['timestamp_s']:
             overlaps += 1
-    return {'samples_examined': len(values), 'possible_gaps': gaps, 'overlapping_intervals': overlaps,
+    coverage = {'samples_examined': len(values), 'possible_gaps': gaps, 'overlapping_intervals': overlaps,
             'reset_samples': resets,
             'assessment': 'Reported intervals only; no coverage inference before/after samples or across RESET.',
             'limitations': ['Wall-clock changes, restarts and sampling semantics can resemble gaps.',
                             'No gaps found does not prove continuous recording; host and boot remain unverified.']}
+    if window is not None:
+        start, end = window
+        intervals, latest = [], None
+        reset_boundary = start
+        for sample in values:
+            finish = sample['timestamp_s']
+            if sample['since_boot']:
+                reset_boundary = max(reset_boundary, finish)
+            else:
+                intervals.append((max(reset_boundary, finish - sample['interval_s']), min(end, finish)))
+                latest = finish
+        covered, edge = 0, start
+        for first, last in sorted(intervals):
+            if last > max(first, edge):
+                covered += last - max(first, edge)
+                edge = last
+        coverage['replay_window'] = {'requested_seconds': end - start, 'covered_seconds': covered,
+                                     'latest_usable_sample_s': latest}
+    return coverage

@@ -59,6 +59,8 @@ def arguments(page,settings):
         if settings.atop_date:
             args+=['--atop-date',settings.atop_date]
             if settings.atop_extended: args+=['--atop-extended']
+        if settings.sysstat_history and settings.investigation_mode:
+            args.append('--sysstat-history')
         for key,flag in (('since_us','--since-us'),('until_us','--until-us')):
             if getattr(settings,key) and (not settings.investigation_mode or settings.investigation_mode=='period'): args+=[flag,getattr(settings,key)]
     return args
@@ -128,6 +130,25 @@ async def collect_firewall(*,window='day',since_us=None,until_us=None,system_jou
 
 async def collect_ports():
     return await collect_arguments(['ports','--json'])
+
+
+async def collect_device_health(selector, mount_id):
+    from .device_health import validate_selector
+
+    return await collect_arguments(['device-health', '--device', validate_selector(selector),
+                                    '--mount-id', str(mount_id), '--json'])
+
+
+async def collect_resolver_context(target, replica=None, invocation=None):
+    args = ['resolver-context', '--json']
+    if target is not None:
+        args += ['--target', target]
+    if replica:
+        args += ['--replica-evidence', ':'.join(map(str, replica))]
+        if invocation is not None:
+            args += ['--compose-invocation-evidence', invocation]
+    value = await collect_arguments(args)
+    return value['resolver_context']
 
 
 async def collect_arguments(args):

@@ -1,6 +1,7 @@
 """Synthetic wheel/package fixtures; no host install, network or native evidence."""
 import hashlib
 import io
+import json
 from pathlib import Path
 import shutil
 import stat
@@ -72,7 +73,7 @@ class DebPackageTests(unittest.TestCase):
             (source/'packaging/debian/application-files.txt').write_text('faultlens/__init__.py\n')
             (source/'faultlens/local_private.py').write_text('value = \"synthetic unreviewed module\"\n')
             (source/'faultlens/__init__.py').write_text('__version__ = "0.1.0.dev0"\n')
-            for name in ('control','faultlens','README.Debian','changelog'):
+            for name in ('control','faultlens','README.Debian','changelog',*build_deb.RECORDER_UNITS):
                 shutil.copyfile(build_deb.ROOT/'packaging/debian'/name,source/'packaging/debian'/name)
             for name in ('LICENSE','NOTICE','README.md','docs/third-party.md'):
                 (source/name).write_text('Synthetic package document fixture.\n')
@@ -93,6 +94,23 @@ class DebPackageTests(unittest.TestCase):
                 self.assertIn('./usr/share/faultlens/vendor/example-1.0.dist-info/licenses/LICENSE',names)
                 self.assertIn('./usr/share/doc/faultlens/build-manifest.json',names)
                 self.assertIn('./usr/share/doc/faultlens/LICENSE',names)
+                timer = './usr/lib/systemd/user/faultlens-docker-network.timer'
+                service = './usr/lib/systemd/user/faultlens-docker-network.service'
+                watcher = './usr/lib/systemd/user/faultlens-docker-network-watch.service'
+                journal = './usr/lib/systemd/user/faultlens-docker-event-journal.service'
+                self.assertIn('OnCalendar=*-*-* *:0/2:00', archive.extractfile(timer).read().decode())
+                self.assertIn('WantedBy=timers.target', archive.extractfile(timer).read().decode())
+                self.assertIn('ExecStart=/usr/bin/faultlens record-docker-network', archive.extractfile(service).read().decode())
+                self.assertIn('ExecStart=/usr/bin/faultlens watch-docker-network', archive.extractfile(watcher).read().decode())
+                journal_unit = archive.extractfile(journal).read().decode()
+                self.assertIn('ExecStart=/usr/bin/faultlens journal-docker-events', journal_unit)
+                self.assertIn('StandardOutput=journal', journal_unit)
+                self.assertFalse(any('.target.wants/' in name for name in names))
+                manifest = json.load(archive.extractfile('./usr/share/doc/faultlens/build-manifest.json'))
+                self.assertIn('packaging/debian/faultlens-docker-network.timer', manifest['source_sha256'])
+                self.assertIn('packaging/debian/faultlens-docker-network.service', manifest['source_sha256'])
+                self.assertIn('packaging/debian/faultlens-docker-network-watch.service', manifest['source_sha256'])
+                self.assertIn('packaging/debian/faultlens-docker-event-journal.service', manifest['source_sha256'])
                 self.assertTrue(all(not item.mode & 0o6000 for item in entries))
                 self.assertNotIn('./usr/share/faultlens/faultlens/local_private.py',names)
             control=subprocess.check_output(['dpkg-deb','--ctrl-tarfile',str(first)])
