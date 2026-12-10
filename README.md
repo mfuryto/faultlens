@@ -54,7 +54,7 @@ It reports missing logs or recordings and shows when a cause is uncertain. Docke
 IP recording and local HTTP checks are opt-in. Use `--json` on supported CLI
 commands for structured output.
 
-[Terminal guide](docs/tui.md) · [CLI reference](docs/cli-reference.md) ·
+[User manual](docs/user-manual.md) · [Terminal reference](docs/tui.md) · [CLI reference](docs/cli-reference.md) ·
 [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 Licensed under [GPL-3.0-or-later](LICENSE). See the [bundled dependency licenses](docs/third-party.md).

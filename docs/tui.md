@@ -1,14 +1,13 @@
-# UserDock-style terminal workspace
+# FaultLens terminal workspace reference
 
-Faultlens uses the same interaction structure as the locally reviewed UserDock
-reference: Textual Header, status line, horizontal TabbedContent, row-cursor
-DataTables, modal screens and Footer. The old curses renderer is removed. The
-primary workspace is domain tables, not a JSON/object menu. CLI collectors and
-structured output remain independent of Textual.
+Start with the [user manual](user-manual.md) for illustrated navigation and
+incident walkthroughs. This reference describes the controls, collection scope,
+preferences, evidence sources and interpretation limits in more detail.
 
 ## Install and launch
 
-Use a trusted checkout as its owner:
+If FaultLens is installed from the [.deb package](debian-package.md), launch it
+with `faultlens`. From a trusted source checkout, use:
 
 ```sh
 python3 -m venv .venv
