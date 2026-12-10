@@ -62,7 +62,7 @@ def assignments(text):
         if len(containers) != 1:
             raise ValueError('Unresolved shared Docker network namespace')
         shared.update(containers)
-    return owners, shared
+    return dict(owners), shared
 
 
 def events(text, since, until):
