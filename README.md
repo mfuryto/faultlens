@@ -1,51 +1,60 @@
-# Faultlens
+# FaultLens
 
-**Local Linux troubleshooting, with a terminal workspace and CLI.**
+**Investigate Linux incidents over SSH or from a local terminal.**
 
-Faultlens helps administrators investigate problems now, during a chosen period or
-before a restart. It brings together system measurements, service state, journal
-messages, existing Atop recordings and crash evidence, explaining what was observed
-and what to investigate next. Findings link to the retained original evidence.
+FaultLens is for the moment a service stops responding, a server restarts, or
+traffic stops reaching an application. It brings system measurements, the journal,
+and existing recordings into one investigation. You can see what was observed,
+which explanations the evidence supports, and what to check first.
 
 [![Security baseline](https://github.com/mfuryto/faultlens/actions/workflows/security-baseline.yml/badge.svg?branch=main)](https://github.com/mfuryto/faultlens/actions/workflows/security-baseline.yml)
 [![CodeQL](https://github.com/mfuryto/faultlens/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/mfuryto/faultlens/actions/workflows/codeql.yml)
 
 ## Install
 
-Download `faultlens_1.3.0_all.deb` from [Releases](https://github.com/mfuryto/faultlens/releases/latest), then install it:
+Save the `.deb` from the [latest stable release](https://github.com/mfuryto/faultlens/releases/latest)
+as `faultlens.deb`, then install it and open the terminal workspace.
 
 ```sh
-sudo apt install ./faultlens_1.3.0_all.deb
-```
-
-APT installs Python when needed. The reviewed terminal frontend is included; no
-virtual environment or pip setup is required. Debian 12 and Ubuntu 24.04 are the
-automated package-test targets. Optional tools such as Atop are installed separately.
-
-## Start
-
-```sh
+sudo apt install ./faultlens.deb
 faultlens
 ```
 
-Use Left/Right to change sections, Enter to open details, Esc to return, `r` to
-refresh and `q` to quit. Data loads when you open a source section; preferences are
-saved per user. See [commands and examples](docs/cli-reference.md) for CLI use.
+The package includes the terminal UI and is tested on Debian 12 and Ubuntu 24.04.
+APT installs Python if needed. [Package guide](docs/debian-package.md)
 
-## What to expect
+## What you can troubleshoot
 
-- Current resource, service and network symptoms, with explanations and next steps.
-- Bounded investigations of retained logs, recordings and supported crash fragments.
-- SSH statistics, firewall/Fail2ban context and port/forwarding evidence in Network.
-- Full local administrator evidence, with clear source coverage and uncertainty.
+| Problem | What FaultLens helps you check |
+| --- | --- |
+| A service crashed or restarted | Follow failures, restarts and evidence of recovery in the same time window. Check whether an OOM kill can be linked to the affected systemd service and invocation. |
+| A server slowed down or stalled | Find busy processes, full filesystems, or storage errors linked to blocked tasks. Compare with earlier workloads using Atop, or replay CPU, memory and disk activity from Sysstat. |
+| SSH or application traffic stopped | Check listening ports and their owners, review SSH authentication, and inspect local firewall rules, routes and NAT. Test a proposed firewall change locally without applying it. |
+| DNS failed in a service or container | Check the service's resolver. Retained evidence and optional Docker IP recording can help identify the affected Compose replica even after an IP address is reused. |
 
-Faultlens runs locally and is read-only by default. It has no telemetry, cloud
-service or daemon, and never elevates itself or changes server logging. Missing logs
-are an unanswered question; a reported event does not establish its underlying cause.
-This is a fault-investigation tool, not a comprehensive security or CVE scanner.
+## Start an investigation
 
-[User documentation](docs/index.md) · [Development](docs/development.md) ·
-[Contributing](CONTRIBUTING.md) · [Report a vulnerability privately](SECURITY.md)
+Use Left and Right to switch sections and Enter to open details. In **Investigate**,
+choose **Problems now**, **A selected period**, or **Before restart**. Start with
+the investigation answer and **First check** when one is available. Open
+**All evidence and coverage** for original records and gaps. Use `F6` to copy
+the highlighted row.
 
-Licensed under [GPL-3.0-or-later](LICENSE). Bundled dependencies retain their
-[upstream licenses](docs/third-party.md).
+The same tools are available from the CLI.
+
+```sh
+faultlens investigate --mode before-restart  # Inspect the previous visible boot
+faultlens service --unit ssh.service         # Inspect service state and retained logs
+faultlens ports --details                   # Review local listener and firewall evidence
+faultlens investigate --save-summary ./incident.txt  # Save a short incident summary
+```
+
+FaultLens runs locally, uses your existing permissions and is read-only by default.
+It reports missing logs or recordings and shows when a cause is uncertain. Docker
+IP recording and local HTTP checks are opt-in. Use `--json` on supported CLI
+commands for structured output.
+
+[User manual](docs/user-manual.md) · [Terminal reference](docs/tui.md) · [CLI reference](docs/cli-reference.md) ·
+[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
+Licensed under [GPL-3.0-or-later](LICENSE). See the [bundled dependency licenses](docs/third-party.md).
