@@ -1,10 +1,11 @@
 # FaultLens
 
-**Troubleshoot Linux servers from a terminal or the command line.**
+**Investigate Linux incidents over SSH or from a local terminal.**
 
-FaultLens brings system measurements, the journal and existing recordings into one
-investigation. It shows what happened, which explanations the evidence supports,
-and what to check first. You can open the original records behind a finding.
+FaultLens is for the moment a service stops responding, a server restarts, or
+traffic stops reaching an application. It brings system measurements, the journal,
+and existing recordings into one investigation. You can see what was observed,
+which explanations the evidence supports, and what to check first.
 
 [![Security baseline](https://github.com/mfuryto/faultlens/actions/workflows/security-baseline.yml/badge.svg?branch=main)](https://github.com/mfuryto/faultlens/actions/workflows/security-baseline.yml)
 [![CodeQL](https://github.com/mfuryto/faultlens/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/mfuryto/faultlens/actions/workflows/codeql.yml)
@@ -22,23 +23,36 @@ faultlens
 The package includes the terminal UI and is tested on Debian 12 and Ubuntu 24.04.
 APT installs Python if needed. [Package guide](docs/debian-package.md)
 
-## Investigate a problem
+## What you can troubleshoot
+
+| Problem | What FaultLens helps you check |
+| --- | --- |
+| A service crashed or restarted | Follow failures, restarts and evidence of recovery in the same time window. Check whether an OOM kill can be linked to the affected systemd service and invocation. |
+| A server slowed down or stalled | Find busy processes, full filesystems, or storage errors linked to blocked tasks. Compare with earlier workloads using Atop, or replay CPU, memory and disk activity from Sysstat. |
+| SSH or application traffic stopped | Check listening ports and their owners, review SSH authentication, and inspect local firewall rules, routes and NAT. Test a proposed firewall change locally without applying it. |
+| DNS failed in a service or container | Check the service's resolver. Retained evidence and optional Docker IP recording can help identify the affected Compose replica even after an IP address is reused. |
+
+## Start an investigation
 
 Use Left and Right to switch sections and Enter to open details. In **Investigate**,
 choose **Problems now**, **A selected period**, or **Before restart**. Start with
 the investigation answer and **First check** when one is available. Open
-**All evidence and coverage** for original records and gaps.
+**All evidence and coverage** for original records and gaps. Use `F6` to copy
+the highlighted row.
 
-- **System and services** show CPU, memory, disk and process activity, along with
-  service failures, restarts and evidence of recovery. Existing Atop or Sysstat
-  recordings can put a resource spike in context.
-- **Network and DNS** show listener, route and firewall evidence. When retained
-  records support it, FaultLens can link a DNS failure to a resolver and Docker
-  Compose replica.
+The same tools are available from the CLI.
 
-For the CLI, run `faultlens investigate` or `faultlens service --unit NAME.service`.
-FaultLens runs locally and reads evidence with your existing permissions. Missing
-records are shown as gaps, and collection such as Docker IP recording is opt-in.
+```sh
+faultlens investigate --mode before-restart  # Inspect the previous visible boot
+faultlens service --unit ssh.service         # Inspect service state and retained logs
+faultlens ports --details                   # Review local listener and firewall evidence
+faultlens investigate --save-summary ./incident.txt  # Save a short incident summary
+```
+
+FaultLens runs locally, uses your existing permissions and is read-only by default.
+It reports missing logs or recordings and shows when a cause is uncertain. Docker
+IP recording and local HTTP checks are opt-in. Use `--json` on supported CLI
+commands for structured output.
 
 [Terminal guide](docs/tui.md) · [CLI reference](docs/cli-reference.md) ·
 [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
