@@ -51,6 +51,78 @@ further features are separate decisions.
    the verification results. Further sources and correlations require a separate
    decision tied to a concrete incident that FaultLens cannot explain.
 
+## Future work · RAID and storage health
+
+**Status** — Added to the backlog. Scheduling and implementation are deferred.
+Extend the existing FaultLens CLI, JSON output, terminal workspace and
+historical incident analysis. Start by reviewing the current disk-health reader,
+filesystem capacity checks, storage and blocked-task correlation, and kernel
+change evidence so the new work reuses those paths.
+
+1. **Storage inventory.** Discover HDDs, SSDs and NVMe drives, SATA, SAS, NVMe
+   and USB connections, controllers and drivers. Map partitions, filesystems,
+   mounts and supported service dependencies. Use serial numbers, WWNs and
+   `/dev/disk/by-id` to reconcile identity across reboots. Discover Linux
+   software RAID and record each array's level, layout, UUID, capacity and
+   active, missing, failed and spare members.
+2. **Linux software RAID.** Start with mdadm and RAID 0, 1, 4, 5, 6 and 10.
+   Report normal, degraded and inactive arrays, remaining redundancy and the
+   risk of another failure. Check physically present but absent members,
+   superblocks, event counters, prior membership and stale metadata. Report
+   recovery, resync, check, repair and reshape, including speed, progress, ETA
+   and evidence of stalls or unexpectedly slow progress. Interpret bitmap and
+   consistency history separately from physical disk and filesystem health.
+   A nonzero `mismatch_cnt` flags a consistency discrepancy with user-data
+   impact still unknown.
+3. **Physical disk and filesystem health.** Extend the existing SMART/NVMe
+   view with vendor-specific attributes, smartctl exit bitmasks, allocation
+   and media errors, communication errors, timeouts, temperatures, uptime,
+   self-test history, SSD wear, reserve and write volume. Compare retained
+   history where available. Evaluate SMART PASSED together with the other
+   evidence. Start filesystem analysis with ext4 journal, metadata, read-only
+   remounts, last check, capacity, inodes and current versus historical errors.
+4. **Incident analysis and backup evidence.** Correlate retained storage and
+   service events with kernel and driver changes, controller and link faults,
+   IOMMU/DMAR/DMA errors, disk timeouts, disappearing RAID members, corruption,
+   restarts and NUT/UPS reports. Show observed facts, likely causes, competing
+   explanations and uncertainty. Review local cron and systemd backup jobs
+   and logs, starting with rclone. Identify authentication or transfer
+   failures, scripts that hide failure status and the last documented
+   success. Record successful transfer, verified backup and RAID redundancy
+   as distinct facts. Exclude authentication tokens from collection and output.
+5. **Storage Health view and recovery guidance.** Show arrays, members,
+   redundancy, progress and ETA, disk and filesystem evidence, backup status,
+   risks and next actions. Use **Healthy**, **Warning**, **Critical** and
+   **Unknown** in the TUI and preserve machine-readable JSON. Give operators
+   a contextual plan for investigating missing members, checking membership,
+   rejoining or replacing disks, monitoring rebuilds, and verifying
+   consistency, disk health, offline filesystems and backups. Each step
+   records its rationale, prerequisites, risks, operator commands, expected
+   result and checkpoint. Base repair advice on corroborating evidence.
+
+**Read-only collection** — Review `/proc/mdstat`, md and block sysfs,
+`/dev/disk/by-id`, exported mdadm detail and examine output, `smartctl -j -x`,
+`lsblk --json`, `findmnt --json`, `tune2fs -l`, the journal, `lspci` and
+`/proc/cmdline`. Bound reads and report missing tools, permissions, timeouts
+and incomplete evidence as gaps. The first implementation is diagnostic.
+Operators retain control of self-tests, RAID assembly and membership, disk
+writes, RAID and filesystem repairs, kernel settings and reboots. Any later
+administration capability needs separate approval, validated target identity,
+privilege checks and an audit log.
+
+**Acceptance before release** — Use simulated data for healthy and degraded
+four-disk RAID10, a physically present missing member, stale event counters,
+variable rebuild speeds, consistency mismatches, SMART PASSED with ATA errors,
+kernel upgrades followed by DMAR and I/O errors, subsequent ext4 corruption,
+historical-only ext4 errors, revoked rclone access, hidden backup failures and
+device renaming across boots. Keep tests isolated from real disks and arrays.
+Document the rules and limitations, update the README and user manual, and
+complete security review and regression tests before release.
+
+**Later scope** — XFS, Btrfs and ZFS filesystem analysis, ZFS and Btrfs arrays,
+hardware RAID including HPE Smart Array, Dell PERC and LSI/Broadcom MegaRAID,
+scheduled checks, status-change alerts and guided administration.
+
 ## Capability inventory
 
 **Verified** means implemented and verified for the stated contract by the cited automated tests. **Insufficiently verified** means a path exists with missing end-to-end or failure-case verification. **Partial** means the wider requested capability is incomplete. **Missing**, **Excluded** and **Unavailable** respectively identify an absent implementation, an intentional product boundary and a conclusion that requires independent evidence.
