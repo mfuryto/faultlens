@@ -121,7 +121,7 @@ def workflow_errors(data: bytes) -> list[str]:
         assert workflow['concurrency'] == {
             'group': 'security-${{ github.workflow }}-${{ github.ref }}',
             'cancel-in-progress': True}
-        assert set(workflow['jobs']) == {'baseline', 'package'}
+        assert set(workflow['jobs']) == {'baseline', 'package', 'ubuntu-2604'}
         job = workflow['jobs']['baseline']
         assert set(job) == {'runs-on', 'timeout-minutes', 'steps'}
         assert job['runs-on'] == 'ubuntu-24.04'
@@ -141,10 +141,17 @@ def workflow_errors(data: bytes) -> list[str]:
             assert set(step) == {'name', 'run'}
             assert step['run'] == command
         assert all(isinstance(step['name'], str) for step in steps)
+        # Keep the existing required baseline job and run the same locked UI and
+        # regression steps with the newer distribution's own Python interpreter.
+        assert workflow['jobs']['ubuntu-2604'] == {
+            'runs-on': 'ubuntu-26.04', 'timeout-minutes': 10,
+            'steps': [checkout, steps[2], steps[3], {
+                'name': 'Qualify Ubuntu 26.04 process contracts',
+                'run': '/tmp/faultlens-ui-env/bin/python scripts/platform_acceptance.py --target ubuntu-26.04 --frontend'}]}
         package = workflow['jobs']['package']
         assert set(package) == {'runs-on', 'timeout-minutes', 'strategy', 'steps'}
         assert package['runs-on'] == 'ubuntu-24.04' and package['timeout-minutes'] == 8
-        assert package['strategy'] == {'fail-fast': False, 'matrix': {'target': ['debian-12', 'ubuntu-24.04']}}
+        assert package['strategy'] == {'fail-fast': False, 'matrix': {'target': ['debian-12', 'ubuntu-24.04', 'ubuntu-26.04']}}
         package_steps = package['steps']
         assert len(package_steps) == 3 and package_steps[0] == checkout
         expected_package_commands = (

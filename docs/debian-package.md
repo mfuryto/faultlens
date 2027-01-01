@@ -1,10 +1,11 @@
 # Debian package and release verification
 
-Version 1.4.0 is distributed as a downloadable `.deb`, with corresponding source and
+FaultLens is distributed as a downloadable `.deb`, with corresponding source and
 checksums, through [GitHub Releases](https://github.com/mfuryto/faultlens/releases).
-There is no project APT repository. Additional Ubuntu-server testing is planned by
-the owner after receiving the package; it is follow-up verification, not a functional
-limitation or release blocker. Container results describe installation/process tests.
+There is no project APT repository. Automated tests cover Debian 12,
+Ubuntu 24.04 and Ubuntu 26.04 on x86-64. The package tests use clean containers.
+Access to the journal, RAID hardware and other optional sources depends on
+the server and the account running FaultLens.
 
 ## Runtime and dependencies
 
@@ -60,7 +61,7 @@ explicit packaging/docs inputs are exported: ignored environments, credentials,
 local modules, collected evidence and the Git directory are not package inputs.
 The security policy requires this allowlist to match tracked application modules.
 
-Stable versions match the application version (`1.2.2`). Development snapshots use
+Stable versions match the application version. Development snapshots use
 the source version and commit timestamp/hash. `--version`, `--epoch` and
 `--source-revision` support explicit source-archive rebuild inputs; versions must
 retain the application identity. Release qualification upgrades an internal RC
@@ -105,6 +106,7 @@ are preserved. Removal does not authorize deleting user data or changing logging
 ```sh
 python3 scripts/package_acceptance.py --target debian-12 --wheelhouse /tmp/faultlens-package-wheels
 python3 scripts/package_acceptance.py --target ubuntu-24.04 --wheelhouse /tmp/faultlens-package-wheels
+python3 scripts/package_acceptance.py --target ubuntu-26.04 --wheelhouse /tmp/faultlens-package-wheels
 ```
 
 These developer tests require Docker; installed Faultlens does not. Each target uses

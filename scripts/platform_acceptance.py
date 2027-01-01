@@ -16,7 +16,8 @@ from faultlens.commands import _capture
 
 IMAGE='python@sha256:726d304906fa5eb468e5531e366548d1903286352f5adb54ef508ac01fbd80c6'
 WHEELS=Path('/tmp/faultlens-platform-wheels')
-TARGETS={'debian-12':('debian','12',(3,11)),'ubuntu-24.04':('ubuntu','24.04',(3,12))}
+TARGETS={'debian-12':('debian','12',(3,11)), 'ubuntu-24.04':('ubuntu','24.04',(3,12)),
+         'ubuntu-26.04':('ubuntu','26.04',(3,14))}
 CONTAINER_SCRIPT='''python -I -B scripts/platform_acceptance.py --target debian-12 2>&1
 python -m venv /tmp/faultlens-ui-env
 /tmp/faultlens-ui-env/bin/python -m pip install --disable-pip-version-check --no-index --find-links=/wheels --require-hashes --only-binary=:all: -r requirements-tui.txt
@@ -73,8 +74,8 @@ def native(target,*,frontend=False,execute=_capture,os_info=release,ui_version=f
                 raise ValueError('Native resource measurements were not available: '+options[0])
         if options[0] in {'status','health'} and any(
                 data.get(key,{}).get('state') not in {'available','partial','unavailable'}
-                or not isinstance(data.get(key,{}).get('rows'),list) for key in ('processes','filesystems')):
-            raise ValueError('Native process/filesystem source state was not reported')
+                or not isinstance(data.get(key,{}).get('rows'),list) for key in ('processes','filesystems','disks')):
+            raise ValueError('Native process, filesystem or disk source state was not reported')
         if options[0]=='status' and (data.get('login_sessions',{}).get('state') not in {'available','partial','unavailable'} or not isinstance(data.get('login_sessions',{}).get('rows'),list)):
             raise ValueError('Native session-source state was not reported')
         if options[0]=='health' and data.get('failed_services',{}).get('state') not in {'available','unavailable'}:

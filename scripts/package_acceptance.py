@@ -16,6 +16,7 @@ from build_deb import build, digest, source_version
 IMAGES={
     'debian-12':'debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc',
     'ubuntu-24.04':'ubuntu@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8',
+    'ubuntu-26.04':'ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd',
 }
 
 
@@ -71,8 +72,8 @@ def qualify(target,wheelhouse,artifact=None):
             for line in release.splitlines():
                 match=re.fullmatch(r'(ID|VERSION_ID)=\"?([a-z0-9.]+)\"?',line)
                 if match: fields[match[1]]=match[2]
-            expected=('debian','12') if target=='debian-12' else ('ubuntu','24.04')
-            if (fields.get('ID'),fields.get('VERSION_ID'))!=expected: raise ValueError('Pinned target identity mismatch')
+            if (fields.get('ID'),fields.get('VERSION_ID'))!=tuple(target.split('-',1)):
+                raise ValueError('Pinned target identity mismatch')
             run(['docker','exec',cid,'sh','-ec','test ! -e /usr/bin/python3; test ! -e /usr/bin/faultlens'])
             apt=['docker','exec',cid,'apt-get']
             run([*apt,'--no-download','--no-install-recommends','-y','install','/packages/'+first.name],success=False)

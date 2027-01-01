@@ -60,7 +60,8 @@
         "matrix": {
           "target": [
             "debian-12",
-            "ubuntu-24.04"
+            "ubuntu-24.04",
+            "ubuntu-26.04"
           ]
         }
       },
@@ -80,6 +81,32 @@
         {
           "name": "Qualify reproducible package lifecycle",
           "run": "/tmp/faultlens-package-env/bin/python scripts/package_acceptance.py --target ${{ matrix.target }} --wheelhouse /tmp/faultlens-package-wheels"
+        }
+      ]
+    },
+    "ubuntu-2604": {
+      "runs-on": "ubuntu-26.04",
+      "timeout-minutes": 10,
+      "steps": [
+        {
+          "name": "Check out repository",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "fetch-depth": 0,
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Install hash-locked optional frontend",
+          "run": "python3 -m venv /tmp/faultlens-ui-env\n/tmp/faultlens-ui-env/bin/python -m pip download --disable-pip-version-check --require-hashes --only-binary=:all: --dest /tmp/faultlens-platform-wheels -r requirements-tui.txt\n/tmp/faultlens-ui-env/bin/python -m pip install --disable-pip-version-check --no-index --find-links=/tmp/faultlens-platform-wheels --require-hashes --only-binary=:all: -r requirements-tui.txt"
+        },
+        {
+          "name": "Test collectors and the real terminal workspace",
+          "run": "/tmp/faultlens-ui-env/bin/python -m unittest discover -s tests -v"
+        },
+        {
+          "name": "Qualify Ubuntu 26.04 process contracts",
+          "run": "/tmp/faultlens-ui-env/bin/python scripts/platform_acceptance.py --target ubuntu-26.04 --frontend"
         }
       ]
     }

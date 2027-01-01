@@ -140,7 +140,8 @@ class DebPackageTests(unittest.TestCase):
             self.assertEqual(1,run(stderr=out))
         self.assertIn('Reinstall a verified Faultlens .deb',out.getvalue())
         self.assertNotIn('pip',out.getvalue())
-        self.assertEqual({'debian-12','ubuntu-24.04'},set(IMAGES))
+        self.assertEqual({'debian-12','ubuntu-24.04','ubuntu-26.04'},set(IMAGES))
+        self.assertEqual(len(IMAGES),len(set(IMAGES.values())))
         for image in IMAGES.values(): self.assertRegex(image,r'^(debian|ubuntu)@sha256:[0-9a-f]{64}$')
 
     def test_installed_suggestions_use_public_launcher_without_changing_source_usage(self):

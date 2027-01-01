@@ -20,8 +20,9 @@ sudo apt install ./faultlens.deb
 faultlens
 ```
 
-The package includes the terminal UI and is tested on Debian 12 and Ubuntu 24.04.
-APT installs Python if needed. [Package guide](docs/debian-package.md)
+The package includes the terminal UI. Automated installation tests cover
+Debian 12, Ubuntu 24.04 and Ubuntu 26.04 on x86-64. APT installs Python if
+needed. [Package guide](docs/debian-package.md)
 
 ## What you can troubleshoot
 

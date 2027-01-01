@@ -4,9 +4,9 @@ Design recorded before implementation, 2026-11-16. The owner requests continued 
 on the ordered delivery plan. Milestones 1/2 have implementation and synthetic tests;
 operator usefulness and real SSH/server acceptance remain open.
 
-The first qualification candidates are Debian 12/Python 3.11 and Ubuntu 24.04/Python
-3.12 on Linux x86-64. These are exact test targets, not production-support claims.
-Ubuntu uses the existing hosted CI runner. Debian uses the reviewed cached official
+The Linux x86-64 test targets are Debian 12 with Python 3.11, Ubuntu 24.04
+with Python 3.12 and Ubuntu 26.04 with Python 3.14. Each Ubuntu version has
+its own hosted CI runner. Debian uses the reviewed cached official
 Python image pinned by immutable digest. Containers share a host kernel and do not
 establish booted-server, service-manager, remote-SSH or workload qualification.
 
@@ -50,11 +50,14 @@ docker pull python@sha256:726d304906fa5eb468e5531e366548d1903286352f5adb54ef508a
 
 The Docker check fails instead of pulling an unprepared image automatically. It uses
 a unique container-ID file and removes only that created container on failure/timeout.
-The full suite retains existing CLI/Textual resource budgets. On an actual Ubuntu
-24.04/Python 3.12 development runner with the reviewed frontend environment, also run:
+The full suite retains existing CLI/Textual resource budgets. On Ubuntu with
+the reviewed frontend environment, run the check for the local release.
 
 ```sh
+# Ubuntu 24.04
 .venv/bin/python scripts/platform_acceptance.py --target ubuntu-24.04 --frontend
+# Ubuntu 26.04
+.venv/bin/python scripts/platform_acceptance.py --target ubuntu-26.04 --frontend
 ```
 
 Wrong OS/Python/architecture/frontend setups fail before native collection. This is
@@ -68,7 +71,7 @@ new daemon. No failure of an optional diagnostic source is labeled a healthy ser
 | --- | --- | --- |
 | Debian 12, Python 3.11.18, pinned x86-64 container | Native CLI before/after reviewed frontend, full suite; missing systemctl/journalctl/ss/Atop are handled explicitly | Booted service manager, real incident history, SSH and workload impact |
 | Ubuntu 24.04, Python 3.12, hosted x86-64 CI | Full suite and native CLI with reviewed frontend; each exact revision is gated by the baseline check | Operator configuration, existing administrator access, SSH and workload impact |
-| Development Python 3.14.4 | Full synthetic regression suite | Does not select a supported server distribution |
+| Ubuntu 26.04, Python 3.14, hosted x86-64 CI | Full suite, native CLI and a separate [package lifecycle check](../debian-package.md#automated-package-qualification) | Operator configuration, administrator access, SSH and workload impact |
 | Owner server A | Owner reports passing combined server checks and confirms SSH usage; [received evidence](../acceptance/server-qualification.md) | Exact revision/versions, detailed terminal/usefulness acceptance and real workload impact remain open |
 | Materially different second server | No owner execution result received | Existing read-only checker and manual workflow remain to be exercised |
 
