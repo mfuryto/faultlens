@@ -30,6 +30,15 @@ An independent system journal feed is available for lifecycle events and IP assi
 
 Investigate reads that account's archive and shows recorder status and recording gaps.
 Package installation leaves activation, log policy and Docker access to administrators.
+
+The optional RAID identity timer records the current member-to-disk bindings
+every fifteen minutes using the account's existing access.
+
+    systemctl --user enable --now faultlens-raid-identity.timer
+
+Investigate shows this account's recorder status and gaps in the selected
+history. Package installation does not enable the timer.
+
 Optional tools such as Atop require a separate administrator decision. Existing
 permissions and retained evidence determine which diagnostics are available.
 

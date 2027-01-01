@@ -14,6 +14,8 @@ ATA = re.compile(r'sd[a-z]{1,5}\Z')
 NVME = re.compile(r'(nvme[0-9]{1,5})n[0-9]{1,5}\Z')
 DEVICE_ID = re.compile(r'[1-9][0-9]{0,9}:[0-9]{1,10}\Z')
 NATIVE_FILESYSTEMS = {'ext2', 'ext3', 'ext4', 'f2fs', 'xfs'}
+ATA_SECTOR_WARNING = 'ATA reports pending or offline uncorrectable sectors.'
+NVME_MEDIA_WARNING = 'NVMe reports accumulated media or data-integrity errors.'
 NVME_WARNINGS = (
     'Available spare is below its threshold.',
     'A temperature threshold was crossed.',
@@ -102,11 +104,15 @@ def resolve_device(selector, *, sys_root=Path('/sys')):
 
 
 def pin_device(target):
-    descriptor = os.open('/dev/' + target.name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    return pin_block(target.name, target.number)
+
+
+def pin_block(name, number):
+    descriptor = os.open('/dev/' + name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         info = os.fstat(descriptor)
         if (not stat.S_ISBLK(info.st_mode) or info.st_uid != 0
-                or (os.major(info.st_rdev), os.minor(info.st_rdev)) != target.number):
+                or (os.major(info.st_rdev), os.minor(info.st_rdev)) != number):
             raise ValueError('The device node did not match the selected disk.')
         return descriptor
     except BaseException:
@@ -161,7 +167,7 @@ def evidence(raw, exit_status, protocol):
             if unknown := warning & ~0x3f:
                 warnings.append(f'NVMe reported unknown critical warning bits 0x{unknown:02x}.')
         if metrics.get('media_errors', 0):
-            warnings.append('NVMe reports accumulated media or data-integrity errors.')
+            warnings.append(NVME_MEDIA_WARNING)
     else:
         raw_temperature = data.get('temperature', {}).get('current')
         if type(raw_temperature) is int and -100 <= raw_temperature <= 250:
@@ -175,9 +181,9 @@ def evidence(raw, exit_status, protocol):
                 if type(value) is int and 0 <= value < 2**48:
                     metrics[name] = value
         if any(metrics.get(key, 0) for key in ('Current_Pending_Sector', 'Offline_Uncorrectable')):
-            warnings.append('ATA reports pending or offline uncorrectable sectors.')
-    if passed is False:
-        warnings = warnings or ['The device reported a failing SMART status.']
+            warnings.append(ATA_SECTOR_WARNING)
+    if passed is False and not exit_status & 8:
+        warnings.insert(0, 'The device reported a failing SMART status.')
     if warnings:
         return 'warning', 'The device reported health warnings or retained errors.', metrics, warnings
     if passed is True:
@@ -185,26 +191,77 @@ def evidence(raw, exit_status, protocol):
     return 'unknown', 'A complete SMART verdict was not reported.', metrics, []
 
 
-def collect(selector, runner=None, *, mount_id=None):
+def unavailable(reason):
+    return {'schema_version': 1, 'command': 'device-health', 'state': 'unavailable', 'device': None,
+            'protocol': None, 'checked_at_us': time.time_ns() // 1000, 'limit': LIMIT, 'metrics': {}, 'warnings': [],
+            'reason': reason}
+
+
+def collect(selector, runner=None, *, mount_id=None, raid_member=None, disk=None):
     from .commands import CommandRunner
 
-    validate_selector(selector)
+    if disk is not None:
+        from .disk_inventory import recheck, validate_binding
+
+        if selector is not None or mount_id is not None or raid_member is not None:
+            raise ValueError('Choose one disk health target.')
+        validate_binding(disk)
+    elif raid_member is None:
+        validate_selector(selector)
+    else:
+        from .raid_member_health import recheck, validate
+
+        if selector is not None or mount_id is not None:
+            raise ValueError('Choose one disk health target.')
+        validate(raid_member)
     if mount_id is not None and (not DEVICE_ID.fullmatch(selector) or type(mount_id) is not int or not 0 < mount_id < 2**64):
         raise ValueError('A mount ID requires a kernel major:minor device ID.')
-    result = {'schema_version': 1, 'command': 'device-health', 'state': 'unavailable', 'device': None,
-              'protocol': None, 'checked_at_us': time.time_ns() // 1000, 'limit': LIMIT, 'metrics': {}, 'warnings': []}
-    try:
-        if mount_id is not None and not mount_matches(selector, mount_id):
-            return {**result, 'reason': 'The selected mount could not be rechecked.'}
-        target = resolve_device(selector)
-    except FileNotFoundError:
-        return {**result, 'reason': 'The selected disk could not be found in the current kernel device inventory.'}
-    except (OSError, ValueError):
-        return {**result, 'reason': 'The selected device could not be mapped to a supported direct ATA or PCIe NVMe disk.'}
+    result = unavailable('Device health could not be verified.')
+    if disk is not None:
+        try:
+            target = recheck(disk)
+        except (OSError, ValueError, RuntimeError):
+            return {**result, 'reason': 'Disk identity is uncertain. Refresh Storage before retrying.'}
+    elif raid_member is not None:
+        binding = {'array': raid_member['array'], 'member': raid_member['member'], 'state': 'uncertain',
+                   'reason': 'The RAID member or disk identity could not be rechecked. Refresh Storage.'}
+        result['raid_link'] = binding
+        try:
+            target = recheck(raid_member)
+        except (OSError, ValueError):
+            return {**result, 'reason': binding['reason']}
+        binding.update(state='verified' if raid_member['wwid'] else 'current_boot',
+                       reason=('Current RAID membership and disk WWID matched.'
+                               if raid_member['wwid'] else 'Current RAID membership and kernel disk sequence matched. '
+                               'A stable hardware identifier is unavailable.'))
+    else:
+        try:
+            if mount_id is not None and not mount_matches(selector, mount_id):
+                return {**result, 'reason': 'The selected mount could not be rechecked.'}
+            target = resolve_device(selector)
+        except FileNotFoundError:
+            return {**result, 'reason': 'The selected disk could not be found in the current kernel device inventory.'}
+        except (OSError, ValueError):
+            return {**result, 'reason': 'The selected device could not be mapped to a supported direct ATA or PCIe NVMe disk.'}
     result.update(device=target.name, protocol=target.protocol)
     if target.power_transition:
         return {**result, 'state': 'skipped', 'reason': 'The kernel reports a suspended device or a power transition.'}
     native = (runner or CommandRunner()).read_device_health(target)
+    if disk is not None:
+        try:
+            if native.state == 'device_changed' or recheck(disk) != target:
+                raise ValueError('Disk changed')
+        except (OSError, ValueError, RuntimeError):
+            return {**result, 'device': None, 'protocol': None,
+                    'reason': 'Disk identity could not be verified after the read. Refresh Storage.'}
+    elif raid_member is not None:
+        try:
+            if native.state == 'device_changed' or recheck(raid_member) != target:
+                raise ValueError('RAID target changed')
+        except (OSError, ValueError):
+            reason = 'The RAID member or disk could not be verified after the read. Refresh Storage.'
+            binding.update(state='uncertain', reason=reason)
+            return {**result, 'device': None, 'protocol': None, 'reason': reason}
     if native.state != 'completed':
         reason = {
             'missing': 'A trusted smartctl executable is unavailable.',
@@ -215,7 +272,7 @@ def collect(selector, runner=None, *, mount_id=None):
         }.get(native.state, 'The health read could not be completed.')
         return {**result, 'reason': reason}
     try:
-        if (resolve_device(selector) != target
+        if disk is None and raid_member is None and (resolve_device(selector) != target
                 or mount_id is not None and not mount_matches(selector, mount_id)):
             return {**result, 'reason': 'Device identity changed during the read.'}
         state, reason, metrics, warnings = evidence(native.stdout, native.returncode, target.protocol)
@@ -235,6 +292,9 @@ def detail(report):
               'Current_Pending_Sector': 'Pending sectors (reported raw)',
               'Offline_Uncorrectable': 'Offline uncorrectable sectors (reported raw)'}
     view = {'Health result': report['reason']}
+    if binding := report.get('raid_link'):
+        view['RAID member'] = f"{binding['array']} / {binding['member']}"
+        view['Disk association'] = binding['reason']
     if report['device']:
         view['Current disk'] = f"/dev/{report['device']} ({report['protocol'].upper()})"
     if report['warnings']:

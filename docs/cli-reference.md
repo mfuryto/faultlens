@@ -366,8 +366,8 @@ own scope and unchanged confidence; no permission-denial cause is guessed.
 
 ## Current processes and mount capacity
 
-`faultlens status` and `faultlens health` include independent `processes` and
-`filesystems` sources. Readable output highlights retained examples and affected
+`faultlens status` and `faultlens health` include independent `processes`,
+`filesystems` and `disks` sources. Readable output highlights retained examples and affected
 mounts; `--details` and `--json` retain every collected row, exact counters, sampling
 intervals and coverage. `--sample-seconds` also controls the short process CPU
 sample. CPU is relative to one logical CPU; RSS includes shared pages and must not
@@ -376,9 +376,26 @@ be added as unique memory. A new/reused or unreadable process is not zero usage.
 Mount space and inode usage are independent. Writable mounts use exact 90% review
 and 95% critical thresholds; read-only mounts may be intentional. Unprobed types,
 identity changes, unavailable sources and missing inode denominators stay explicit.
+
+In `status --json`, `filesystems.raid.arrays[].filesystem_impact` lists
+supported or uncertain mount paths to an array, including LVM and dm-crypt
+layers. The legacy `mounts` list contains direct mount matches.
+Each array's `service_impact` reports observed systemd service and mount
+associations, sample coverage, and which relationships remain uncertain.
 No arbitrary path, process control, repair or cleanup is accepted. These are bounded
 current-namespace readings, not complete inventory or historical conclusions.
 See [process and storage design](architecture/system-process-storage.md).
+
+### List disks and backing paths
+
+`faultlens status --json` and `faultlens health --json` include
+`disks.rows[]` with the whole-disk name, capacity, model, available identity,
+Linux md dependencies and mounted filesystem paths. Each link includes
+its state and a reason when uncertain. See `disks.coverage.issues` for
+incomplete scans. The inventory does not open device nodes or run smartctl.
+Its `health` field is `not_checked`, `unsupported` or `uncertain`. Request a
+current reading separately. To check all eligible disks in one run, use
+[Storage → Check all disks](user-manual.md#check-all-disks) in the TUI.
 
 ### Read current health for one disk
 
@@ -389,8 +406,9 @@ faultlens device-health --device sda --json
 
 Use the name of a direct ATA disk or a native PCIe NVMe namespace with existing
 access to a trusted `smartctl`. A kernel major:minor ID can select a direct
-partition, which is mapped to its whole disk. The TUI also verifies the
-original mount ID. ATA uses the standby guard and skips the read if the power
+partition, which is mapped to its whole disk. Checks started from a mount verify its original
+mount ID. Checks from Storage → Disks recheck the selected disk identity before
+and after the read. ATA uses the standby guard and skips the read if the power
 mode cannot be checked. An unavailable reading is distinct from a device
 reporting a pass. Device health is current evidence and cannot identify the
 cause of a historical storage fault.

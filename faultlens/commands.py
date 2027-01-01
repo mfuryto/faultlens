@@ -17,9 +17,11 @@ import json
 from urllib.parse import urlencode
 
 from .journal import APPLICATION_FIELDS, CONTAINER_FIELDS, MANAGER_RELOAD_MESSAGES, MAX_REALTIME_US, PODMAN_EXECUTABLES, SYSTEMD_EVENT_IDS, SHUTDOWN_REQUEST, SYSTEMD_FIELDS, UNIT_OOM_KILL, validate_window
+from .journal import SMARTD_EXECUTABLES
 
 JOURNAL_OUTPUT_FIELDS = '--output-fields='+','.join((
-    'MESSAGE','MESSAGE_ID','ERRNO','_TRANSPORT','_PID','_COMM','_UID','PRIORITY','_BOOT_ID','_KERNEL_DEVICE','_HOSTNAME','_SYSTEMD_CGROUP','_SYSTEMD_USER_UNIT',*SYSTEMD_FIELDS,*CONTAINER_FIELDS,*APPLICATION_FIELDS,
+    'MESSAGE','MESSAGE_ID','ERRNO','_TRANSPORT','_PID','_COMM','_UID','PRIORITY','_BOOT_ID','_KERNEL_DEVICE','_HOSTNAME','_SYSTEMD_CGROUP','_SYSTEMD_USER_UNIT',
+    '_UDEV_SYSNAME','_UDEV_DEVLINK',*SYSTEMD_FIELDS,*CONTAINER_FIELDS,*APPLICATION_FIELDS,
 ))
 DOCKER_NETWORK_EVENT_FORMAT = ('{"Type":{{json .Type}},"Action":{{json .Action}},'
                                '"ID":{{json .Actor.ID}},"Container":{{json (index .Actor.Attributes "container")}},'
@@ -120,6 +122,14 @@ CATALOG = {
 }
 EVENT_FILTERS = {
     'kernel_warnings': ('--priority=warning', '_TRANSPORT=kernel'),
+    'raid_events': (r'--grep=^(md/raid[0-9]*:.*: Disk failure on |md: (recovery of RAID array |resync of RAID array |[^ ]+ stopped\.)'
+                    r'|(blk_update_request: )?I/O error, dev |Buffer I/O error on dev '
+                    r'|nvme[0-9]+(n[0-9]+: .* @ LBA |: I/O .* timeout)|nvme nvme[0-9]+: I/O .* timeout'
+                    r'|Device: [^,]+, (FAILED SMART|Failed SMART|[0-9]+ (Currently|Total|Offline)|ATA error count increased'
+                    r'|Self-Test Log error count increased|new Self-Test Log error|Critical Warning'
+                    r'|SMART/Health value: Media and Data Integrity Errors|[^,]+, S/N:|removed |reconnected |open\(\) of ))',
+                    '_TRANSPORT=kernel', '+', '_COMM=smartd', '_UID=0',
+                    *('_EXE='+path for path in SMARTD_EXECUTABLES)),
     'systemd_events': ('_PID=1', '_COMM=systemd',
                        *('MESSAGE_ID='+value for value in (*SYSTEMD_EVENT_IDS,SHUTDOWN_REQUEST,UNIT_OOM_KILL)),
                        '+', '_PID=1', '_COMM=systemd', '_UID=0',
@@ -137,8 +147,9 @@ EVENT_FILTERS = {
     'firewall_events': ('_TRANSPORT=kernel',),
 }
 TOOLS = ("free", "df", "systemctl", "journalctl", "systemd-analyze", "atop", "ss", "who", "loginctl", "ip", "bridge", "busctl", "git", "docker",
-         'nft','iptables-save','ip6tables-save','iptables','ip6tables','ufw','fail2ban-client','bpftrace','systemd-run','sadf','smartctl','curl')
+         'nft','iptables-save','ip6tables-save','iptables','ip6tables','ufw','fail2ban-client','bpftrace','systemd-run','sadf','smartctl','mdadm','curl')
 TOOL_PURPOSES = {
+    'mdadm': 'Optional: explicitly read Linux software RAID metadata.',
     **{name:'Optional: inspect existing local firewall/Fail2ban state with firewall; no changes or probes.'
        for name in ('nft','iptables-save','ip6tables-save','iptables','ip6tables','ufw','fail2ban-client')},
     "busctl": "Optional: read existing Firewalld zone context with D-Bus activation disabled.",
@@ -281,6 +292,13 @@ def _capture(argv: list[str], timeout: float = 2.0, limit: int = 262144, pass_fd
 
 class CommandRunner:
     def read_docker_recorder_state(self):
+        return self._read_user_recorder_state('faultlens-docker-network.timer', 'faultlens-docker-network.service',
+                                              'faultlens-docker-network-watch.service')
+
+    def read_raid_recorder_state(self):
+        return self._read_user_recorder_state('faultlens-raid-identity.timer', 'faultlens-raid-identity.service')
+
+    def _read_user_recorder_state(self, *units):
         executable = trusted_tool('systemctl')
         if executable is None:
             return Result('missing')
@@ -291,8 +309,7 @@ class CommandRunner:
                 return Result('unavailable')
             return _capture([executable, '--user', '--no-pager', '--no-ask-password', 'show', '--all',
                              '--property=Id,LoadState,ActiveState,UnitFileState,Result,ExecMainStartTimestampMonotonic',
-                             'faultlens-docker-network.timer', 'faultlens-docker-network.service',
-                             'faultlens-docker-network-watch.service'],
+                             *units],
                             timeout=0.6, limit=4096, user_runtime=True)
         except (OSError, ValueError, subprocess.SubprocessError):
             return Result('unavailable')
@@ -309,6 +326,33 @@ class CommandRunner:
             standby = ['-n', 'standby,3,5'] if device.protocol == 'ata' else []
             return _capture([executable, '-j', '-d', device.protocol, *standby, '-H', '-A',
                              f'/proc/self/fd/{descriptor}'], timeout=4, limit=65536, pass_fds=(descriptor,))
+        except PermissionError:
+            return Result('permission_denied')
+        except ValueError:
+            return Result('device_changed')
+        except (OSError, subprocess.SubprocessError):
+            return Result('unavailable')
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
+    def read_raid_metadata(self, name, device, *, detail=False) -> Result:
+        from .device_health import DEVICE_ID, pin_block
+        from .raid_metadata import validate_name
+
+        validate_name(name)
+        if type(detail) is not bool or not DEVICE_ID.fullmatch(device):
+            raise ValueError('Invalid RAID metadata target.')
+        executable = trusted_tool('mdadm')
+        if executable is None:
+            return Result('missing')
+        number = tuple(map(int, device.split(':')))
+        descriptor = None
+        try:
+            descriptor = pin_block(name, number)
+            mode = ['--detail', '--export'] if detail else ['--examine']
+            return _capture([executable, *mode, '--config=none', f'/proc/self/fd/{descriptor}'],
+                            timeout=1.0, limit=32768, pass_fds=(descriptor,))
         except PermissionError:
             return Result('permission_denied')
         except ValueError:
@@ -550,12 +594,23 @@ class CommandRunner:
 
     def read_system_resources(self,kind,sample_seconds):
         import math
-        if (not isinstance(kind,str) or kind not in {'processes','filesystems'} or type(sample_seconds) not in {int,float}
+        if (not isinstance(kind,str) or kind not in {'processes','filesystems','disks'} or type(sample_seconds) not in {int,float}
                 or not math.isfinite(sample_seconds) or not 0.05<=sample_seconds<=1):
             raise ValueError('Invalid resource inquiry')
         helper=str(Path(__file__).with_name('_system_exec.py').resolve())
         try:return _capture([sys.executable,'-I','-B','-S',helper,kind,str(sample_seconds)],limit=1048576)
         except (OSError,ValueError,UnicodeError,subprocess.SubprocessError):return Result('unavailable')
+
+    def read_raid_service_usage(self, targets):
+        from .raid_service_usage import selectors
+
+        selectors(targets)
+        helper = str(Path(__file__).with_name('_system_exec.py').resolve())
+        try:
+            return _capture([sys.executable, '-I', '-B', '-S', helper, 'raid-services',
+                             json.dumps(targets, separators=(',', ':'))], limit=524288)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Result('unavailable')
 
     def read_http_peer(self, server, client):
         """Read the observed server side of one numeric loopback TCP connection."""

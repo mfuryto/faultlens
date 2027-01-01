@@ -22,6 +22,9 @@ def validate(data,kind):
             or not isinstance(data.get('limitations'),list) or any(not isinstance(value,str) for value in data['limitations'])
             or not isinstance(data.get('rows'),list) or len(data['rows'])>(512 if kind=='processes' else 256)):
         raise ValueError('Invalid resource report')
+    if kind == 'disks':
+        from .disk_inventory import validate as validate_disks
+        return validate_disks(data)
     identities=set()
     if kind=='processes':
         if type(data.get('clock_ticks_per_second')) is not int or not 0<data['clock_ticks_per_second']<=1000000:
@@ -65,11 +68,15 @@ def validate(data,kind):
                 if type(capacity['read_only_flag']) is not bool:raise ValueError('Invalid mount flags')
                 from .filesystems import capacity as compute_capacity
                 if compute_capacity(SimpleNamespace(**capacity['raw']))!=capacity:raise ValueError('Inconsistent filesystem calculation')
+    if kind == 'filesystems' and 'raid' in data:
+        from .raid_status import validate as validate_raid
+
+        validate_raid(data['raid'])
     return data
 
 
 def read_source(kind,runner,sample_seconds=0.1):
-    if kind not in {'processes','filesystems'}:raise ValueError('Unsupported resource source')
+    if kind not in {'processes','filesystems','disks'}:raise ValueError('Unsupported resource source')
     started=datetime.now(timezone.utc).isoformat()
     source={'state':'unavailable','rows':[],'coverage':{},'reason':'source_not_supported',
             'limitations':['This resource source could not be assessed; no zero/healthy result is inferred.']}
@@ -85,11 +92,15 @@ def read_source(kind,runner,sample_seconds=0.1):
                 source.update(parsed,reason=None)
             except (ValueError,KeyError,TypeError,OverflowError,UnicodeError,RecursionError):source['reason']='unsupported_or_over_limit_output'
     source.update(started_at=started,finished_at=datetime.now(timezone.utc).isoformat())
+    if kind == 'filesystems' and source.get('raid', {}).get('arrays'):
+        from .raid_service_usage import attach
+
+        attach(source['raid']['arrays'], runner)
     return source
 
 
 def attach(data,runner=None,sample_seconds=0.1):
     runner=runner or CommandRunner()
-    for kind in ('processes','filesystems'):
+    for kind in ('processes','filesystems','disks'):
         data[kind]=read_source(kind,runner,sample_seconds)
     data['collected_at']=datetime.now(timezone.utc).isoformat()

@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MAX_WHEEL = 16 * 1024 * 1024
 MAX_EXPANDED = 128 * 1024 * 1024
 RECORDER_UNITS = ('faultlens-docker-network.service', 'faultlens-docker-network.timer',
-                  'faultlens-docker-network-watch.service', 'faultlens-docker-event-journal.service')
+                  'faultlens-docker-network-watch.service', 'faultlens-docker-event-journal.service',
+                  'faultlens-raid-identity.service', 'faultlens-raid-identity.timer')
 
 
 def digest(path):

@@ -29,6 +29,8 @@ APT installs Python if needed. [Package guide](docs/debian-package.md)
 | --- | --- |
 | A service crashed or restarted | Follow failures, restarts and evidence of recovery in the same time window. Check whether an OOM kill can be linked to the affected systemd service and invocation. |
 | A server slowed down or stalled | Find busy processes, full filesystems, or storage errors linked to blocked tasks. Compare with earlier workloads using Atop, or replay CPU, memory and disk activity from Sysstat. |
+| A disk reported errors | Run [Storage → Check all disks](docs/user-manual.md#check-all-disks) for a prioritized SMART and NVMe list. Open a disk to see why it needs attention and which mounts depend on it through RAID, LVM or encryption. |
+| A RAID array degraded or began rebuilding | Open [Storage](docs/user-manual.md#check-storage-and-raid) beside Network. Check remaining redundancy, rebuild progress and affected mounts and services. Follow the array into Investigate for journal evidence. |
 | SSH or application traffic stopped | Check listening ports and their owners, review SSH authentication, and inspect local firewall rules, routes and NAT. Test a proposed firewall change locally without applying it. |
 | DNS failed in a service or container | Check the service's resolver. Retained evidence and optional Docker IP recording can help identify the affected Compose replica even after an IP address is reused. |
 
@@ -51,7 +53,7 @@ faultlens investigate --save-summary ./incident.txt  # Save a short incident sum
 
 FaultLens runs locally, uses your existing permissions and is read-only by default.
 It reports missing logs or recordings and shows when a cause is uncertain. Docker
-IP recording and local HTTP checks are opt-in. Use `--json` on supported CLI
+IP recording, RAID identity recording and local HTTP checks are opt-in. Use `--json` on supported CLI
 commands for structured output.
 
 [User manual](docs/user-manual.md) · [Terminal reference](docs/tui.md) · [CLI reference](docs/cli-reference.md) ·

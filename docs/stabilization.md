@@ -59,7 +59,7 @@ are superseded by the Textual tab/table/dialog acceptance review. The new worksp
 uses UserDock's navigation model, while retaining Faultlens's read-only source policy.
 No UserDock account-management operations or project source are incorporated.
 
-Stabilization checks cover all eight sections, typed settings, actual dialog focus,
+Stabilization checks cover all nine sections, typed settings, actual dialog focus,
 arrow navigation, compact SSH layouts, evidence literals, cache/source scope, bounded
 collection/cancellation, normal/interrupt terminal restoration and missing dependencies.
 The optional frontend adds a reviewed, hash-pinned dependency closure; CLI imports

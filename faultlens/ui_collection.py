@@ -139,6 +139,72 @@ async def collect_device_health(selector, mount_id):
                                     '--mount-id', str(mount_id), '--json'])
 
 
+async def collect_disk_health(binding):
+    from .disk_inventory import validate_binding
+
+    evidence = json.dumps(validate_binding(binding), separators=(',', ':'))
+    return await collect_arguments(['device-health', '--disk-evidence', evidence, '--json'])
+
+
+async def checked_disk_health(binding):
+    """Keep a failed or mismatched read local to its selected inventory row."""
+    from .device_health import detail, unavailable
+
+    try:
+        async with asyncio.timeout(10):
+            report = await collect_disk_health(binding)
+        if report['state'] not in {'reported_pass', 'warning', 'unknown', 'unavailable', 'skipped'}:
+            raise ValueError('Unexpected health state')
+        identity = report['device'], report['protocol']
+        if identity != (binding['name'], binding['protocol']) and not (
+                report['state'] == 'unavailable' and identity == (None, None)):
+            return unavailable('Disk identity mismatch. Refresh Storage before retrying.')
+        if (not isinstance(report['reason'], str) or not report['reason']
+                or not isinstance(report['limit'], str) or type(report['checked_at_us']) is not int
+                or not isinstance(report['warnings'], list)
+                or not all(isinstance(item, str) for item in report['warnings'])
+                or not isinstance(report['metrics'], dict)
+                or not all(type(value) is int for value in report['metrics'].values())
+                or report['state'] != 'warning' and report['warnings']
+                or report['state'] in {'unavailable', 'skipped'} and report['metrics']):
+            raise ValueError('Invalid health evidence')
+        detail(report)  # Validate the fields and measurement names used in disk details.
+        return report
+    except TimeoutError:
+        return unavailable('Disk health read timed out. Retry this disk separately.')
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return unavailable('The selected disk or health report could not be verified. Refresh Storage.')
+
+
+async def collect_raid_member_health(binding):
+    from .raid_member_health import validate
+
+    evidence = json.dumps(validate(binding), separators=(',', ':'))
+    return await collect_arguments(['device-health', '--raid-member-evidence', evidence, '--json'])
+
+
+async def collect_current_raid_member_health(array, member):
+    from .raid_member_health import current_binding
+
+    binding = await asyncio.to_thread(current_binding, array, member)
+    return await collect_raid_member_health(binding)
+
+
+async def collect_raid_metadata(array, candidate=None):
+    from .raid_metadata import validate_name
+
+    args = ['raid-metadata', '--array', validate_name(array), '--json']
+    if candidate:
+        args += ['--candidate', validate_name(candidate)]
+    return await collect_arguments(args)
+
+
+async def collect_raid_progress(array):
+    from .raid_metadata import validate_name
+
+    return await collect_arguments(['raid-progress', '--array', validate_name(array), '--json'])
+
+
 async def collect_resolver_context(target, replica=None, invocation=None):
     args = ['resolver-context', '--json']
     if target is not None:

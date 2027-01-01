@@ -53,11 +53,16 @@ further features are separate decisions.
 
 ## Future work · RAID and storage health
 
-**Status** — Added to the backlog. Scheduling and implementation are deferred.
-Extend the existing FaultLens CLI, JSON output, terminal workspace and
-historical incident analysis. Start by reviewing the current disk-health reader,
-filesystem capacity checks, storage and blocked-task correlation, and kernel
-change evidence so the new work reuses those paths.
+**In development.** The [Storage tab](user-manual.md#check-storage-and-raid)
+next to Network shows whole disks, Linux md arrays, redundancy, rebuilds
+and capacity warnings. The disk list follows mounted filesystem paths and
+supports explicit SMART and NVMe checks on one or all verified native devices.
+[Check all disks](user-manual.md#check-all-disks) prioritizes warnings and
+measurements needing review and separates unresolved reads from reported
+passes. Storage links arrays to current mounts and possible service use.
+Investigate keeps historical RAID evidence separate. The broader work below
+includes further disk, filesystem and backup checks. No release candidate
+has been cut for these changes.
 
 1. **Storage inventory.** Discover HDDs, SSDs and NVMe drives, SATA, SAS, NVMe
    and USB connections, controllers and drivers. Map partitions, filesystems,

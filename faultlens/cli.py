@@ -282,7 +282,7 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
         argv = ['tui']
     parser = SafeArgumentParser(prog="faultlens", description="Local read-only Linux diagnostics. With no arguments, open the terminal workspace; use explicit commands for scripts.")
     parser.add_argument("--version", action="version", version="Faultlens " + __version__)
-    parser.add_argument("command", nargs="?", choices=("status", "check", "history", "diagnose", "incidents", "network", "security", "tui", "health", "investigate", "service", "ssh", "firewall", "ports", "device-health", "resolver-context", "record-docker-network", "watch-docker-network", "journal-docker-events", "verify-http-trace"), default="status",
+    parser.add_argument("command", nargs="?", choices=("status", "check", "history", "diagnose", "incidents", "network", "security", "tui", "health", "investigate", "service", "ssh", "firewall", "ports", "device-health", "raid-metadata", "raid-progress", "record-raid-identity", "resolver-context", "record-docker-network", "watch-docker-network", "journal-docker-events", "verify-http-trace"), default="status",
                         help="Use record-docker-network for one IP observation or watch-docker-network to record on Docker events.")
     parser.add_argument("--window",choices=("boot","hour","day","period"),help="SSH/firewall log window: boot/hour/day/period; firewall defaults to day, ssh to boot.")
     parser.add_argument('--unit',type=service_unit,help='One literal system .service name to investigate with service; system logs for the current boot or a selected period.')
@@ -292,6 +292,10 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
     parser.add_argument('--replica-evidence', help=argparse.SUPPRESS)
     parser.add_argument('--compose-invocation-evidence', help=argparse.SUPPRESS)
     parser.add_argument('--device', help='One local native disk name or kernel major:minor ID for device-health.')
+    parser.add_argument('--disk-evidence', help=argparse.SUPPRESS)
+    parser.add_argument('--raid-member-evidence', help=argparse.SUPPRESS)
+    parser.add_argument('--array', help='Select a Linux software RAID array for raid-metadata or raid-progress.')
+    parser.add_argument('--candidate', help='Optionally examine one additional block device by kernel name for raid-metadata.')
     parser.add_argument('--mount-id', type=int, help='Verify a current mount ID with device-health and a major:minor device ID.')
     parser.add_argument("--details", action="store_true", help="Show technical measurements, references and source limitations.")
     parser.add_argument("--json", action="store_true", help="Emit structured observations to stdout only.")
@@ -346,6 +350,24 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
         from .docker_network_watch import watch
 
         return watch(stderr, runner=runner, sources=sources)
+    if args.command == 'record-raid-identity':
+        if len(argv) != (2 if args.json else 1) or any(value not in {'record-raid-identity', '--json'} for value in argv):
+            parser.error('record-raid-identity only accepts --json.')
+        if (platform or sys.platform) != 'linux':
+            print('Faultlens supports Linux only.', file=stderr)
+            return 1
+        from .raid_identity_archive import record
+
+        result = record()
+        saved = result['state'] == 'recorded'
+        if args.json:
+            print(json.dumps(result, ensure_ascii=True), file=stdout)
+        elif saved:
+            print(f"Saved {result['members_recorded']} RAID member identities. "
+                  f"{result['members_skipped']} skipped, {result['observations_retained']} observations retained.", file=stdout)
+        else:
+            print(result['reason'], file=stderr)
+        return 0 if saved else 1
     if args.command == 'record-docker-network':
         if len(argv) != (2 if args.json else 1) or any(value not in {'record-docker-network', '--json'} for value in argv):
             parser.error('record-docker-network only accepts --json.')
@@ -421,7 +443,33 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
         parser.error("SSH journal analysis is supported only with diagnose.")
     if args.sysstat_history and args.command != 'investigate':
         parser.error('--sysstat-history requires investigate.')
-    if (args.device is not None) != (args.command == 'device-health'):
+    raid_member = None
+    if args.raid_member_evidence is not None:
+        from .raid_member_health import validate as validate_raid_member
+        from .journal import unique_object
+
+        if args.command != 'device-health' or args.device is not None or args.mount_id is not None:
+            parser.error('RAID member evidence selects one device-health target.')
+        try:
+            if len(args.raid_member_evidence) > 1024:
+                raise ValueError
+            raid_member = validate_raid_member(json.loads(args.raid_member_evidence, object_pairs_hook=unique_object))
+        except (ValueError, RecursionError):
+            parser.error('Invalid RAID member evidence.')
+    disk = None
+    if args.disk_evidence is not None:
+        from .disk_inventory import validate_binding
+        from .journal import unique_object
+
+        if args.command != 'device-health' or args.device is not None or args.mount_id is not None or raid_member is not None:
+            parser.error('Disk inventory evidence selects one device-health target.')
+        try:
+            if len(args.disk_evidence) > 1024:
+                raise ValueError
+            disk = validate_binding(json.loads(args.disk_evidence, object_pairs_hook=unique_object))
+        except (ValueError, RecursionError):
+            parser.error('Invalid disk inventory evidence.')
+    if (args.device is not None or raid_member is not None or disk is not None) != (args.command == 'device-health'):
         parser.error('Use device-health with --device and one local disk name or major:minor ID.')
     if args.mount_id is not None and (args.device is None or ':' not in args.device or not 0 < args.mount_id < 2**64):
         parser.error('--mount-id requires device-health with a major:minor device ID.')
@@ -430,6 +478,18 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
 
         try:
             validate_selector(args.device)
+        except ValueError as error:
+            parser.error(str(error))
+    if (args.array is not None) != (args.command in {'raid-metadata', 'raid-progress'}) or (
+            args.candidate is not None and args.command != 'raid-metadata'):
+        parser.error('Use --array with raid-metadata or raid-progress. --candidate requires raid-metadata.')
+    if args.array is not None:
+        from .raid_metadata import validate_name
+
+        try:
+            validate_name(args.array)
+            if args.candidate is not None:
+                validate_name(args.candidate)
         except ValueError as error:
             parser.error(str(error))
     if args.atop_extended and (args.command not in {'diagnose','investigate'} or args.atop_date is None):
@@ -495,7 +555,13 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
                 boot_id=args.boot_id,system_journal=args.system_journal)
         elif args.command=='device-health':
             from .device_health import collect
-            data = collect(args.device, runner, mount_id=args.mount_id)
+            data = collect(args.device, runner, mount_id=args.mount_id, raid_member=raid_member, disk=disk)
+        elif args.command=='raid-metadata':
+            from .raid_metadata import collect
+            data = collect(args.array, args.candidate, runner)
+        elif args.command=='raid-progress':
+            from .raid_progress import watch
+            data = watch(args.array)
         elif args.command=='service':
             from .service import collect
             data=collect(args.unit,runner,since_us=args.since_us,until_us=args.until_us,boot_id=args.boot_id)
@@ -581,6 +647,16 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
             from .workspace import detail_text
 
             print(detail_text(detail(data)), file=stdout)
+        elif args.command=='raid-metadata':
+            from .raid_metadata import detail
+            from .workspace import detail_text
+
+            print(detail_text(detail(data)), file=stdout)
+        elif args.command=='raid-progress':
+            from .system_resource_views import raid_watch_detail
+            from .workspace import detail_text
+
+            print(detail_text(raid_watch_detail(data)), file=stdout)
         elif args.command == 'resolver-context':
             from .resolver_context import detail
             from .workspace import detail_text
@@ -633,7 +709,7 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
                 print('Reported login sessions: '+json.dumps(data['login_sessions'],ensure_ascii=True),file=stdout)
             if 'failed_services' in data:
                 print('Failed-service source: '+json.dumps(data['failed_services'],ensure_ascii=True),file=stdout)
-            for key in ('processes','filesystems'):
+            for key in ('processes','filesystems','disks'):
                 if key in data:print(key.capitalize()+' source: '+json.dumps(data[key],ensure_ascii=True,allow_nan=False),file=stdout)
             print("Observations are not a root-cause diagnosis. Use --json for confidence and thresholds.", file=stdout)
         return 0

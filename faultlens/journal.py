@@ -55,6 +55,7 @@ PODMAN_EXECUTABLES = ('/usr/bin/podman', '/bin/podman', '/usr/local/bin/podman')
 DOCKERD_EXECUTABLES = ('/usr/bin/dockerd', '/bin/dockerd', '/usr/sbin/dockerd', '/usr/local/bin/dockerd')
 CRON_EXECUTABLES = ('/usr/sbin/cron', '/usr/sbin/crond', '/sbin/cron', '/sbin/crond')
 NETWORKD_EXECUTABLES = ('/usr/lib/systemd/systemd-networkd', '/lib/systemd/systemd-networkd')
+SMARTD_EXECUTABLES = ('/usr/sbin/smartd', '/sbin/smartd', '/usr/local/sbin/smartd')
 NFT_EXECUTABLES = ('/usr/sbin/nft', '/usr/bin/nft', '/sbin/nft', '/usr/local/sbin/nft')
 
 
@@ -140,6 +141,8 @@ class Entry:
     hostname: str | None = None
     systemd_cgroup: str | None = None
     http_response: dict | None = None
+    udev_sysname: str | None = None
+    udev_devlinks: tuple[str, ...] = ()
 
     def reference(self) -> dict:
         return {'source': 'systemd-journal', 'boot_id': self.boot_id,
@@ -158,6 +161,9 @@ def evidence_record(entry):
         record['metadata']['reported_errno'] = entry.reported_errno
     if entry.kernel_device is not None:
         record['metadata']['kernel_device'] = entry.kernel_device
+    if entry.udev_devlinks:
+        record['metadata']['udev_sysname'] = entry.udev_sysname
+        record['metadata']['udev_devlinks'] = list(entry.udev_devlinks)
     if entry.unit_metadata:
         record['unit_metadata'] = dict(entry.unit_metadata)
     if entry.rejected_unit_metadata:
@@ -287,17 +293,26 @@ def entries(text: str, boot_id: str, *, validator=None) -> tuple[list[Entry], bo
         else:
             reported_errno = None
         executable = item.get('_EXE')
-        if executable not in (*CRON_EXECUTABLES, *NETWORKD_EXECUTABLES):
+        if executable not in (*CRON_EXECUTABLES, *NETWORKD_EXECUTABLES, *SMARTD_EXECUTABLES):
             executable = None
         hostname = item.get('_HOSTNAME')
         if not isinstance(hostname, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,252}', hostname):
             hostname = None
         group = item.get('_SYSTEMD_CGROUP')
+        sysname = item.get('_UDEV_SYSNAME')
+        links = item.get('_UDEV_DEVLINK')
+        links = [links] if isinstance(links, str) else links
+        wwn_links = ()
+        if (device and isinstance(sysname, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', sysname)
+                and isinstance(links, list) and len(links) <= 64):
+            wwn_links = tuple(link for link in links if isinstance(link, str) and
+                              re.fullmatch(r'/dev/disk/by-id/wwn-0x[0-9a-fA-F]{16}(?:-part[1-9][0-9]{0,8})?', link))
         entry = Entry(boot_id, realtime, monotonic, cursor, item.get('_TRANSPORT', ''),
                       item.get('_PID', ''), item.get('_COMM', ''), item.get('MESSAGE_ID', ''), message,
                       item.get('PRIORITY', ''), item.get('_UID', ''), item.get('MESSAGE'),
                       unit_metadata, rejected_unit_metadata, device, reported_errno, container_metadata(item), executable,
-                      hostname, group if cgroup_path(group) else None, structured_response(item))
+                      hostname, group if cgroup_path(group) else None, structured_response(item),
+                      sysname if wwn_links else None, wwn_links)
         if validator is not None and not validator(entry):
             raise ValueError('Unexpected journal candidate')
         result.append(entry)

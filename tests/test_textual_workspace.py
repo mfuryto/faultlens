@@ -545,7 +545,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(selected,app.screen.value)
             await pilot.press('escape','escape','right'); self.assertEqual(1,app.page)
             await pilot.press('left'); self.assertEqual(0,app.page)
-            for _ in range(8): await pilot.press('right')
+            for _ in range(9): await pilot.press('right')
             self.assertEqual(0,app.page)
 
     async def test_keyboard_works_at_compact_ssh_sizes_and_after_resize(self):

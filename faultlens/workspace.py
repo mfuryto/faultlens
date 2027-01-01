@@ -3,13 +3,21 @@ from dataclasses import dataclass
 
 from .presentation import (reading,name,observation_view,finding_view,guide,finding_groups,
                            boot_summary_view,boot_summary_label,timeline_label,escaped)
-from .tui_model import PAGES,SETTING_KEYS,SETTING_NAMES
+from .tui_model import SETTING_KEYS,SETTING_NAMES
 from .interface_presentation import interface_view,measurements
 from .socket_presentation import row_view as socket_view,row_label as socket_label
 from .recording_presentation import recording_view,sample_view,sample_label
 from .crash_presentation import source_view,record_view,record_label
 
-TABS=('System','Health','Network','Signals','History','Investigate','Evidence','Settings')
+# Display order is independent of the existing collection and navigation IDs.
+STORAGE = 8
+TABS = {0: 'System', 1: 'Health', 2: 'Network', STORAGE: 'Storage', 3: 'Signals',
+        4: 'History', 5: 'Investigate', 6: 'Evidence', 7: 'Settings'}
+TAB_ORDER = tuple(TABS)
+
+
+def snapshot_page(page):
+    return {STORAGE: 0, 3: 5}.get(page, page)
 
 
 @dataclass(frozen=True)
@@ -61,7 +69,95 @@ def security_entries(data,settings):
     return signals(data,settings)
 
 
-def page_table(page,data,settings):
+def disk_inventory_entries(source):
+    state = {'available': 'Listed', 'partial': 'Partial', 'unavailable': 'Gap'}[source['state']]
+    count = len(source['rows'])
+    supported = sum(bool(row['binding']) for row in source['rows'])
+    reading = (f'{count} visible | {supported} eligible for SMART or NVMe' if count else
+               'None visible' if state == 'Listed' else 'Could not be assessed')
+    entries = [Entry(('Disks', state, reading), source,
+                     {'What it means': 'Open a disk for identity, mounted filesystems and an optional health check.',
+                      'Coverage': source['coverage'].get('issues', []) or [reading],
+                      'Evidence limits': source['limitations']}, 'disks')]
+    if supported:
+        entries.append(Entry(('Check all disks', 'Run check', f'{supported} of {count} listed | SMART and NVMe'),
+                             source, {'What it means': 'Enter reads supported disks one at a time. Esc stops the check.'},
+                             'check_disks'))
+    return entries
+
+
+def disk_rows(source, checks):
+    from .system_resource_views import disk_view
+
+    rows = []
+    for disk in source['rows']:
+        cells, detail = disk_view(disk, source, checks.get(disk['device']))
+        rows.append(Entry(cells, disk, detail, 'disk'))
+    return rows
+
+
+def storage_table(data):
+    from .system_resource_views import raid_detail, raid_operation, raid_order, storage_decisions
+
+    columns = ('Storage', 'Assessment', 'Current reading')
+    source = data.get('filesystems')
+    disk_entries = disk_inventory_entries(data['disks']) if 'disks' in data else []
+    if source is None:
+        gap = Entry(('Filesystems and RAID', 'Gap', 'No filesystem data in this snapshot'), None,
+                    {'What it means': 'Press r to request a fresh System and Storage snapshot.'})
+        return columns, [gap, *disk_entries]
+    highlights, inventories = [], []
+    raid = source.get('raid')
+    if raid is not None:
+        for array in raid_order(raid):
+            if array['assessment'] == 'active' and array['array_state'] != 'broken' and array['action'] in (None, 'idle'):
+                continue
+            detail = raid_detail(array, raid)
+            value = detail['Remaining redundancy']
+            if array['action'] not in (None, 'idle'):
+                value = raid_operation(array) + ' | ' + value
+            highlights.append(Entry((detail['Array'], detail['Condition'], value), array, detail, 'raid_array'))
+    for row in storage_decisions(source):
+        if row.kind == 'filesystem':
+            highlights.append(Entry((row.label, row.assessment, row.value), row.original, row.detail, row.kind))
+        else:
+            state = {'available': 'Listed', 'partial': 'Partial', 'unavailable': 'Gap'}[row.original['state']]
+            if row.assessment == 'Gap':
+                state = 'Gap'
+            inventories.append(Entry((row.label, state, row.value), row.original, row.detail, row.kind))
+    if raid is None:
+        inventories.append(Entry(('Linux RAID arrays', 'Gap', 'No RAID inventory in this snapshot'), None,
+                                 {'What it means': 'RAID visibility is unknown. Press r to refresh.'}))
+    if not raid or not raid['arrays']:
+        inventories.sort(key=lambda row: row.kind != 'filesystems')
+    inventories[1:1] = disk_entries
+    return columns, highlights + inventories
+
+
+def storage_coverage(entries):
+    inventories = [row for row in entries if row.kind not in {'raid_array', 'filesystem', 'check_disks'}]
+    issues = [row.cells[0] for row in inventories if row.cells[1] in {'Gap', 'Partial'}]
+    notes = []
+    arrays = [row for row in entries if row.kind == 'raid_array']
+    if any(row.original['array_state'] == 'broken' or row.original['assessment'] in {'degraded', 'inactive'}
+           for row in arrays):
+        notes.append('RAID needs review')
+    elif any(row.original['assessment'] == 'unknown' for row in arrays):
+        notes.append('RAID state uncertain')
+    elif arrays:
+        notes.append('RAID operation reported')
+    if any(row.kind == 'filesystem' for row in entries):
+        notes.append('High space or inode use')
+    if issues:
+        notes.append('Incomplete coverage for ' + ', '.join(issues))
+    summary = '  |  '.join(notes) or 'Open an inventory to inspect current readings.'
+    return {'Summary': summary, 'Inventory': [' | '.join(row.cells) for row in inventories],
+            'Scope': 'System and Storage share one snapshot. Press r to refresh both.',
+            'Evidence limits': ['Capacity and array state alone cannot establish disk health or a past failure.',
+                                'Open an inventory and press s for its coverage and limits.']}
+
+
+def page_table(page,data,settings,*,retained=False):
     """Return domain columns/rows, never a primary JSON field browser."""
     if page==7:
         from .investigation_flow import PURPOSES
@@ -72,10 +168,14 @@ def page_table(page,data,settings):
         return ('Question / evidence','Assessment / coverage','Observation / scope','Next step'),workflow_entries(data,settings)
     if page==3:return ('Signal / evidence','State','Retained scope','Next step'),security_entries(data,settings)
     if data is None: return ('Item','Value','Status'),[collection_entry(page)]
+    if page == STORAGE:
+        return storage_table(data)
     if page in {0,1,2}:
         from .current_views import build
         view=build(data,('status','health','network')[page])
-        rows=[Entry((row.label,row.value,row.assessment,row.meaning),row.original,row.detail,row.kind) for row in view['rows']]
+        rows=[Entry((row.label,row.value,row.assessment,row.meaning),row.original,row.detail,row.kind)
+              for row in view['rows'] if page != 0 or retained or row.kind not in {'filesystems', 'raid_arrays'}
+              or row.assessment in {'Review', 'Gap', 'Partial'}]
         if page==2:rows.append(Entry(('Port accessibility','Inspect bindings and policy','External access unverified','Open ports, owners, filtering and forwarding evidence'),None,None,'port_accessibility'))
         if page==2:rows.append(Entry(('Investigate network logs','Current or selected period','Open inquiry','Review authentication, firewall and service evidence with explicit scope'),None,None,'network_logs'))
         if settings.investigation_mode: rows.append(Entry(('Investigate a problem now','Current + recent evidence','Open inquiry','Enter opens Problems now'),'now',None,'investigation_start'))
@@ -95,6 +195,43 @@ def page_table(page,data,settings):
         return ('Finding / evidence','Time / confidence','Recorded message / source','Next step'),entries
     from .investigation_flow import evidence
     return ('Evidence / finding','Time / state','Observed evidence','Next step'),evidence(None,data)
+
+
+def related_raid_entry(array, report):
+    from .investigation_flow import context
+    from .raid_navigation import LIMIT, related_history
+
+    source = related_history(array, report['raid_history'])
+    return Entry(('Investigate RAID history',), source,
+                 {'Investigation scope': context(report), 'Relationship limits': LIMIT},
+                 'raid_history', context=report)
+
+
+def raid_event_entry(row, match=None):
+    from .raid_history import detail, event_cells
+
+    *cells, assessment = event_cells(row)
+    view = detail(row)
+    if match:
+        assessment = match['state']
+        view.update({'Link to selected Storage array': match['state'], 'Relationship evidence': match['reason']})
+    if row.get('coverage_gaps'):
+        assessment += ' | Coverage gap'
+    return Entry((*cells, assessment), row, view, 'raid_history_event',
+                 navigation={'reference': row['raid_report']['reference']})
+
+
+def current_raid_entry(candidate, source):
+    from .system_resource_views import raid_detail
+
+    array = candidate['array']
+    association = candidate['relationship']
+    detail = {'Current storage sampled at': source['time'] or 'Not verified',
+              'Relationship to historical event': association['state'],
+              'Relationship evidence': association['reason'],
+              **raid_detail(array, source['raid'])}
+    return Entry(('Current RAID array | ' + array['name'], detail['Condition'], association['state']),
+                 array, detail, 'raid_array')
 
 
 def source_table(entry,data):
@@ -173,12 +310,24 @@ def source_table(entry,data):
         from .tui_model import Settings
         if source['command']=='investigate':return 'Retained inquiry — original snapshot',('Question / evidence','Assessment / coverage','Observation / scope','Next step'),workflow_entries(source,Settings(),actions=False)
         page={'status':0,'health':1,'check':1,'network':2,'security':2,'incidents':4,'history':4,'diagnose':5}[source['command']]
-        columns,rows=page_table(page,source,Settings())
+        columns,rows=page_table(page,source,Settings(),retained=True)
         return 'Retained report — original snapshot',columns,rows
     if entry.kind=='network_issues':
         from .network_review import detail
         return 'Network observations — attack and cause remain Unknown',('Observation','Assessment','Actual evidence','Next step'),[
             Entry((row['title'],row['assessment'],row['observation'],'Enter explains / opens related evidence'),row,detail(row,source),'network_issue') for row in source['cards']]
+    if entry.kind == 'raid_history':
+        if 'focus_array' in source:
+            return 'Investigate | RAID history for ' + source['focus_array'], (
+                'Journal receipt (UTC)', 'Array / member', 'Event', 'Array link'), [
+                raid_event_entry(row, match) for row, match in zip(source['events'], source['associations'])]
+
+        return 'RAID history', ('Journal receipt (UTC)', 'Array / member', 'Event', 'Disk link'), [
+            raid_event_entry(row) for row in source['events']]
+    if entry.kind == 'raid_current_matches':
+        return 'Current Storage | RAID candidates for ' + source['historic_name'], (
+            'Current array', 'Condition', 'Relationship to historical event'), [
+            current_raid_entry(candidate, source) for candidate in source['candidates']]
     if entry.kind == 'dns_investigation':
         from .dns_investigation import detail
         return 'DNS and local resolver', ('Service', 'Reported symptom', 'Assessment', 'Name'), [
@@ -223,13 +372,38 @@ def source_table(entry,data):
         return 'Retained current processes — CPU relative to one logical CPU',('PID','Reported name','CPU (one CPU)','Resident memory'),[
             Entry((str(row['pid']),row['name'],str(row['cpu_percent'])+'%' if row['cpu_percent'] is not None else 'Uncomparable',size(row['rss_bytes'])),
                   row,process_detail(row,source),'process') for row in process_order(source)]
+    if entry.kind == 'disks':
+        return 'Disks', ('Disk / size', 'SMART / NVMe', 'Health', 'RAID / mounts'), disk_rows(source, {})
     if entry.kind=='filesystems':
         from .system_resource_views import filesystem_order,filesystem_detail
         def value(row,key):
             return str(row['capacity'][key])+'%' if row['capacity'] is not None and row['capacity'][key] is not None else 'Not assessed'
-        return 'Retained mounts — shared capacities must not be summed',('Mount','Type / source state','Space used','Inodes used'),[
+        rows = [
             Entry((row['target'],row['filesystem_type']+' / '+row['state'],value(row,'user_used_percent'),value(row,'inode_used_percent')),
                   row,filesystem_detail(row,source),'filesystem') for row in filesystem_order(source)]
+        return 'Filesystems', ('Mount','Type / state','Space used','Inodes used'), rows
+    if entry.kind == 'raid_arrays':
+        from .system_resource_views import raid_detail, raid_operation, raid_order
+
+        rows = []
+        for row in raid_order(source):
+            detail = raid_detail(row, source)
+            rows.append(Entry((detail['Array'], detail['Condition'], detail['Remaining redundancy'],
+                               raid_operation(row)), row, detail, 'raid_array'))
+        return 'Linux RAID arrays', ('Array / level', 'Condition', 'Remaining redundancy', 'Operation'), rows
+    if entry.kind == 'raid_members':
+        from .system_resource_views import (raid_member_association, raid_member_detail,
+                                            raid_member_slot, raid_member_state)
+
+        return 'RAID members · ' + source['name'], ('Member', 'Slot', 'Kernel state', 'Disk association'), [
+            Entry((member['name'], raid_member_slot(member), raid_member_state(member), raid_member_association(member)),
+                  member, raid_member_detail(member), 'raid_member') for member in source['members']]
+    if entry.kind == 'raid_services':
+        return 'Potentially affected services', ('Reported service', 'Evidence', 'Mounted filesystems'), [
+            Entry((service['unit'], 'Observed use' if service['state'] == 'supported' else 'Uncertain link',
+                   ', '.join(mount['target'] + (' (uncertain)' if mount['state'] == 'uncertain' else '')
+                             for mount in service['mounts'])),
+                  service, kind='service') for service in source['services']]
     if entry.kind=='service_messages':
         from .service_diagnostics import problem_rows,record_detail
         from .investigation import utc,excerpt
@@ -482,6 +656,12 @@ def workflow_entries(data,settings,*,actions=True,expanded=False):
         rows.append(Entry(('System changes',f'{count} retained' if count else 'No changes retained',
                           'Package, service, configuration and container history','Review changes and incident links'),
                           changes,kind='system_changes',context=data))
+    if raid := data.get('raid_history'):
+        count = len(raid['events'])
+        rows.append(Entry(('RAID history', 'Coverage gaps' if raid['gaps'] else 'Journal reviewed',
+                           f'{count} retained events' if count else 'No supported events retained',
+                           'Review events and data coverage'), raid, {'Scope': raid['scope']},
+                          'raid_history', context=data))
     if recording := data.get('docker_network_recording'):
         from .docker_recording_status import detail as recording_detail
 

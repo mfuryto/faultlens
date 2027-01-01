@@ -116,8 +116,25 @@ def collect_rows(table,measure=probe):
                 'Capacity and inode counters are not filesystem integrity, hardware health, throughput or historical-pressure evidence.']}
 
 
-def collect():
+def mount_table():
     descriptor=os.open('/proc/self',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC)
-    try:table=mounts(read_at(descriptor,'mountinfo',1048576))
+    try:return mounts(read_at(descriptor,'mountinfo',1048576))
     finally:os.close(descriptor)
-    return collect_rows(table)
+
+
+def collect():
+    from .raid_status import collect as collect_raid
+
+    table = mount_table()
+    report = collect_rows(table)
+    raid = collect_raid(table)
+    if any('filesystem_impact' in array for array in raid['arrays']):
+        from .raid_filesystems import recheck_mounts
+
+        try:
+            current = mount_table()
+        except (OSError, ValueError):
+            current = None
+        recheck_mounts(raid, table, current)
+    report['raid'] = raid
+    return report
