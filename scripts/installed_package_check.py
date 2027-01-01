@@ -40,7 +40,10 @@ def terminal_check(interrupt=False):
         deadline=time.monotonic()+15
         while process.poll() is None and time.monotonic()<deadline:
             if select.select([master],[],[],0.05)[0]: os.read(master,65536)
-        if process.wait(timeout=2)!=(130 if interrupt else 0): raise ValueError('Installed terminal exit failed')
+        code = process.wait(timeout=2)
+        expected = 130 if interrupt else 0
+        if code != expected:
+            raise ValueError(f'Installed terminal exit returned {code}, expected {expected}')
         if termios.tcgetattr(slave)!=before: raise ValueError('Installed terminal was not restored')
     finally:
         if process.poll() is None: process.kill();process.wait()

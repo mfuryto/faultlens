@@ -799,6 +799,23 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             await self.wait_until(pilot,lambda: calls==[0,1,0] and app.job is None)
             self.assertEqual([0,1,0],calls); self.assertIsNone(app.job)
 
+    async def test_quit_and_interrupt_before_collector_starts_keep_exit_status(self):
+        async def unexpected_read(page, settings):
+            self.fail('The collector should have been cancelled before starting')
+        for interrupt, expected in ((True, 130), (False, 0)):
+            with self.subTest(interrupt=interrupt):
+                app = FaultlensApp(initial_collect=False, collector=unexpected_read)
+                async with app.run_test() as pilot:
+                    await pilot.pause()
+                    app.action_refresh()
+                    if interrupt:
+                        await app.action_interrupt()
+                    else:
+                        await app.action_quit()
+                    self.assertIsNone(app.job)
+                    self.assertEqual('cancelled', app.collection_states[0])
+                self.assertEqual(expected, app.return_value)
+
     async def test_cancel_stops_loading_without_starting_the_waiting_tab(self):
         calls=[]; started=asyncio.Event()
         async def collect(page,settings):

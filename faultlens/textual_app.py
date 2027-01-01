@@ -1748,30 +1748,38 @@ class FaultlensApp(App):
         self.notice = 'Collecting ' + label + '... Esc cancels. q exits.'
         self.update_status()
         self.job=asyncio.create_task(self.load(page,options))
+        # A task cancelled before its first await may never enter load().
+        self.job.add_done_callback(lambda job: self.finish_load(page, job))
 
     async def load(self,page,options):
-        cancelled=False
         try:
             value=await self.collector(page,options)
             self.snapshots[page]=value; self.snapshot_options[page]=asdict(options)
             self.table_models.clear()
             self.collection_states[page]='completed'
             self.notice=''
-        except asyncio.CancelledError:
-            self.collection_states[page]='cancelled'
-            cancelled=True; self.notice='Collection cancelled. Press r to retry; no replacement snapshot retained.'
         except Exception as error:
             self.collection_states[page]='failed'
             self.notice=ui_collection.failure_message('System and Storage' if page == 0 else TABS[page],error)
-        finally:
-            self.job=None
-            if self.is_running:
-                self.populate(self.page); self.update_status()
-                if not cancelled: self.call_later(self.ensure_snapshot)
+
+    def finish_load(self, page, job):
+        if self.job is not job:
+            return
+        self.job = None
+        if job.cancelled():
+            self.collection_states[page] = 'cancelled'
+            self.notice = 'Collection cancelled. Press r to retry.'
+        if self.is_running and not self.closing:
+            self.populate(self.page)
+            self.update_status()
+            if not job.cancelled():
+                self.call_later(self.ensure_snapshot)
 
     async def action_cancel(self):
-        if self.job is not None:
-            self.job.cancel(); await self.job
+        job = self.job
+        if job is not None:
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
     async def action_quit(self): self.closing=True; await self.action_cancel(); self.exit(0)
     async def action_interrupt(self):
         focused=self.screen.focused
