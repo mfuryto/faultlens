@@ -35,6 +35,22 @@ def identifiers(proof, serial_directory):
     return result
 
 
+def storage_key(proof, target, sys_root):
+    """Optional exact Storage series key, including boot and diskseq for boot-only disks."""
+    from .disk_history import series_key
+    from .disk_inventory import describe
+
+    try:
+        disk = describe(target.name, sys_root, proof['boot_id'])
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if (disk['device'] != proof['disk_device'] or disk['inode'] != proof['disk_inode']
+            or disk['wwid'] != proof['wwid'] or disk['diskseq'] != proof['diskseq']
+            or disk['protocol'] != target.protocol):
+        return None
+    return series_key(disk)
+
+
 def read_binding(proof, sys_root, proc_root):
     target = recheck(proof, sys_root=sys_root, proc_root=proc_root)
     block = (sys_root / 'dev/block' / proof['member_device']).resolve(strict=True)
@@ -43,15 +59,20 @@ def read_binding(proof, sys_root, proc_root):
     if not serial_directory.is_relative_to(sys_root / 'devices'):
         serial_directory = None
     observed = identifiers(proof, serial_directory)
+    key = storage_key(proof, target, sys_root)
     if (recheck(proof, sys_root=sys_root, proc_root=proc_root) != target
             or observed != identifiers(proof, serial_directory)):
         raise ValueError('Disk identity changed during recording')
-    return target.name, observed
+    if key and storage_key(proof, target, sys_root) != key:
+        key = None
+    return target.name, observed, key
 
 
 def validate(row):
     fields = {'boot_id', 'realtime_us', 'monotonic_us', 'array', 'member', 'disk', 'identifiers'}
-    if (not isinstance(row, dict) or set(row) != fields
+    if (not isinstance(row, dict) or set(row) - {'storage_key'} != fields
+            or ('storage_key' in row and (not isinstance(row['storage_key'], str)
+                                          or not re.fullmatch('[a-f0-9]{64}', row['storage_key'])))
             or type(row['realtime_us']) is not int or not 0 < row['realtime_us'] <= MAX_REALTIME_US
             or type(row['monotonic_us']) is not int or not 0 <= row['monotonic_us'] <= row['realtime_us']
             or not isinstance(row['boot_id'], str) or not BOOT_ID.fullmatch(row['boot_id']) or row['boot_id'] == '0' * 32
@@ -142,14 +163,15 @@ def record(*, archive=None, sys_root=Path('/sys'), proc_root=Path('/proc'),
                 try:
                     if not boot or not proof or proof['boot_id'] != boot:
                         raise ValueError('No verified current RAID member binding')
-                    disk, stable_ids = read_binding(proof, sys_root, proc_root)
+                    disk, stable_ids, key = read_binding(proof, sys_root, proc_root)
                     if not stable_ids:
                         raise ValueError('Stable disk identifiers unavailable')
                 except (OSError, ValueError):
                     skipped += 1
                     continue
                 rows.append({'boot_id': boot, 'realtime_us': clock() // 1000, 'monotonic_us': monotonic() // 1000,
-                             'array': array['name'], 'member': member['name'], 'disk': disk, 'identifiers': stable_ids})
+                             'array': array['name'], 'member': member['name'], 'disk': disk, 'identifiers': stable_ids,
+                             **({'storage_key': key} if key else {})})
         if not rows:
             return {'state': 'unavailable', 'reason': 'No RAID member had a verified binding and readable WWN or serial.',
                     'members_skipped': skipped}
@@ -173,26 +195,39 @@ def links(rows, array, member, reference, identity, *, stopped_at=None):
     if identity['status'] == 'Uncertain':
         return {**result, 'status': 'Uncertain', 'reason': 'The journal identity is unresolved. Archived names cannot resolve it.'}
     ids = identity['identifiers']
-    if not ids:
-        nearby = []
-        for row in rows:
-            if (row['boot_id'], row['array'], row['member']) != (reference['boot_id'], array, member):
-                continue
-            mono_delta = row['monotonic_us'] - reference['monotonic_us']
-            real_delta = row['realtime_us'] - reference['realtime_us']
-            if (abs(mono_delta) <= maximum_gap and abs(real_delta - mono_delta) <= CLOCK_MAPPING_TOLERANCE_US
-                    and (stopped_at is None or row['monotonic_us'] > stopped_at)):
-                nearby.append(row)
-        preceding = [row for row in nearby if row['monotonic_us'] < reference['monotonic_us']]
-        if not preceding:
-            return {**result, 'reason': 'No preceding observation of this array and member in the same boot. Names can be reused.'}
+    nearby = []
+    for row in rows:
+        if (row['boot_id'], row['array'], row['member']) != (reference['boot_id'], array, member):
+            continue
+        mono_delta = row['monotonic_us'] - reference['monotonic_us']
+        real_delta = row['realtime_us'] - reference['realtime_us']
+        if (abs(mono_delta) <= maximum_gap and abs(real_delta - mono_delta) <= CLOCK_MAPPING_TOLERANCE_US
+                and (stopped_at is None or row['monotonic_us'] > stopped_at)):
+            nearby.append(row)
+    preceding = [row for row in nearby if row['monotonic_us'] < reference['monotonic_us']
+                 and row['realtime_us'] < reference['realtime_us']]
+    if not ids and not preceding:
+        return {**result, 'reason': 'No preceding observation of this array and member in the same boot. Names can be reused.'}
+    if preceding:
         nearest = max(preceding, key=lambda row: row['monotonic_us'])
-        if any(row['monotonic_us'] >= nearest['monotonic_us']
-               and relationship(nearest['identifiers'], row['identifiers']) != 'same' for row in nearby):
-            return {**result, 'status': 'Uncertain', 'reason': 'Nearby saved bindings disagree. The disk present at the event is unresolved.'}
-        result.update(status='Possible', event_observation=nearest,
-                      reason='This member was recorded earlier in the same boot. The archive cannot establish continuous membership.')
-        ids = nearest['identifiers']
+        relation = relationship(ids, nearest['identifiers'])
+        if relation == 'different':
+            return {**result, 'status': 'Uncertain', 'reason': 'The journal and nearby saved member identity disagree.'}
+        if not ids or relation == 'same':
+            if any(row['monotonic_us'] >= nearest['monotonic_us']
+                   and (not ids or row['monotonic_us'] <= reference['monotonic_us'])
+                   and (relationship(nearest['identifiers'], row['identifiers']) != 'same'
+                        or row.get('storage_key') and nearest.get('storage_key')
+                        and row['storage_key'] != nearest['storage_key']) for row in nearby):
+                return {**result, 'status': 'Uncertain', 'reason': 'Nearby saved bindings disagree. The disk present at the event is unresolved.'}
+            if ids:
+                supported = bool(ids.get('wwn') and ids['wwn'] == nearest['identifiers'].get('wwn'))
+                result.update(status='Supported' if supported else 'Possible', event_observation=nearest,
+                              reason='Journal identifiers agree with a preceding binding of this array member.')
+            else:
+                result.update(status='Possible', event_observation=nearest,
+                              reason='This member was recorded earlier in the same boot. The archive cannot establish continuous membership.')
+                ids = nearest['identifiers']
 
     by_location = {}
     joined_ids = dict(ids)
@@ -209,7 +244,7 @@ def links(rows, array, member, reference, identity, *, stopped_at=None):
         if relation == 'different' and (same_wwn or same_serial_model):
             strength = 'Uncertain'
         elif relation == 'same' and (same_wwn or same_serial_model):
-            strength = 'Supported' if same_wwn and result['event_observation'] is None else 'Possible'
+            strength = 'Supported' if same_wwn and identity['identifiers'].get('wwn') else 'Possible'
         else:
             continue
         if relationship(joined_ids, previous) == 'different':
@@ -232,7 +267,7 @@ def links(rows, array, member, reference, identity, *, stopped_at=None):
             'Supported': 'The journal and saved binding report the same WWN. Each observation applies to its own boot and time.',
             'Possible': 'The journal and saved binding report the same serial and model. A unique WWN was not corroborated.',
         }[status]
-        if result['event_observation'] and status == 'Possible':
+        if result['event_observation'] and not identity['identifiers'] and status == 'Possible':
             reason = 'Saved identifiers match other observations, but the event itself only has a nearby saved binding.'
         result.update(status=status, reason=reason, related_observations=matches[:4], observations_omitted=len(matches) > 4)
     return result

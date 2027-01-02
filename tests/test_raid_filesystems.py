@@ -131,7 +131,7 @@ class RaidFilesystemTests(unittest.TestCase):
             collect_raid = partial(raid_status.collect, sys_root=graph.sys, proc_root=graph.proc)
             for replaced in ([mount(2, '9:7', '/srv')], [*before, mount(2, '0:27', '/srv', fs='overlay')]):
                 with self.subTest(replaced=replaced), patch('faultlens.filesystems.mount_table',
-                        side_effect=[before, replaced]), patch('faultlens.filesystems.collect_rows', return_value={}), patch(
+                        side_effect=[before, replaced]), patch('faultlens.filesystems.collect_rows', return_value={'rows': []}), patch(
                         'faultlens.raid_status.collect', side_effect=collect_raid):
                     source = filesystems.collect()['raid']
                     link, = source['arrays'][0]['filesystem_impact']['filesystems']

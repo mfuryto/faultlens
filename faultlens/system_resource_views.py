@@ -27,6 +27,13 @@ def process_detail(row,source):
 
 
 def filesystem_assessment(row):
+    state = capacity_assessment(row)
+    if state != 'Critical' and (row.get('ext4') or {}).get('errors_count'):
+        return 'Review'
+    return state
+
+
+def capacity_assessment(row):
     if row['state']=='not_probed':return 'Info'
     if row['state']!='available':return 'Gap'
     values=row['capacity']
@@ -44,7 +51,7 @@ def filesystem_order(source):
 
 
 def filesystem_detail(row,source):
-    values=row['capacity'];state=filesystem_assessment(row)
+    values=row['capacity'];state=capacity_assessment(row)
     if values is None:
         reasons={'filesystem_type_not_probed':'This filesystem type is listed without capacity measurements.',
                  'unprobed_mount_ancestor':'A parent mount is outside the safe probe scope; capacity was not measured.',
@@ -58,6 +65,19 @@ def filesystem_detail(row,source):
         measurements=['Size '+size(values['total_bytes'])+'; available to ordinary users '+size(values['available_bytes']),
             'Space used: '+(str(values['user_used_percent'])+'%' if values['user_used_percent'] is not None else 'Not reported; no denominator'),
             'Inodes used: '+(str(values['inode_used_percent'])+'%; '+str(values['available_inodes'])+' available' if values['inode_used_percent'] is not None else 'Not assessed; no inode denominator reported')]
+    if row['filesystem_type'] == 'ext4' and values is not None:
+        from .investigation import utc
+        stats = row.get('ext4')
+        if stats is None:
+            measurements.append('ext4 error history unavailable.')
+        elif stats['errors_count']:
+            observed = f"ext4 retains {stats['errors_count']} errors. " + observed
+            for label in ('first', 'last'):
+                stamp = stats[label + '_error_time']
+                measurements.append(label.title() + ' retained error | ' + (utc(stamp * 1000000) if stamp else 'Unknown'))
+            measurements.append('Review Storage incidents in Investigate for the same period. Errors can predate this mount.')
+        else:
+            measurements.append('Zero ext4 errors retained. Filesystem integrity remains unverified.')
     return {'Observed':row['target']+' | '+row['filesystem_type']+' | '+observed,
             'Measurements':measurements,'What it means':'Capacity/inode evidence for this reported mount only. Mounts can share storage; reserved space, quotas, permissions and container scope affect interpretation. This is not a filesystem or hardware integrity check.',
             'What you can do':['Review the affected mount, file growth, inode use, retention and intended read-only policy before making changes. No files are deleted and no repair is run.',
@@ -181,6 +201,28 @@ def raid_service_detail(impact):
     return detail
 
 
+def raid_mismatch(row):
+    return row.get('consistency', {}).get('state') == 'mismatch'
+
+
+def consistency_detail(row):
+    item = row.get('consistency', {})
+    state = item.get('state')
+    if state == 'not_applicable':
+        return {'Consistency': 'No redundant copies or parity to compare for this layout.'}
+    count = item.get('mismatch_sectors')
+    if count:
+        result = f'{count} sectors reported by md. This does not identify a bad disk or establish data loss.'
+    elif count == 0:
+        result = 'Zero reported. A completed full check has not been verified.'
+    else:
+        result = 'Unknown. No stable mismatch count was available.'
+    if row['action'] in {'check', 'repair', 'resync'}:
+        result += ' Operation in progress. Recheck after completion.'
+    return {'Consistency': result, 'Consistency policy': item.get('policy') or 'Unknown',
+            'Last sync action': (item.get('last_action') or 'Unknown') + ' | Check RAID history for completion or interruption.'}
+
+
 def raid_summary(row):
     from .raid_progress import OPERATIONS
     from .raid_redundancy import evaluate
@@ -197,6 +239,8 @@ def raid_summary(row):
         step = 'Check member availability and Read RAID metadata before considering assembly or repair.'
     elif row['assessment'] == 'unknown':
         step = 'Refresh Storage and compare Members with Read RAID metadata.'
+    elif raid_mismatch(row) and row['action'] not in OPERATIONS:
+        step = 'Verify backups and member health. Check the last consistency operation before considering repair.'
     elif row['action'] in OPERATIONS:
         step = 'Open Watch progress to see whether the operation is advancing.'
         if margin == 0:
@@ -224,6 +268,12 @@ def raid_summary(row):
         affected.append('Direct mounts | ' + ', '.join(row['mounts']) if row['mounts'] else
                         'No direct mount matched. Filesystem impact is unknown.')
     return {'Remaining redundancy': remaining, 'First check': step,
+            **consistency_detail(row),
+            **({'Before any intervention': [
+                'Confirm a tested restore covers the affected mounts. Review Investigate → Backup evidence.',
+                'Match the WWN, array UUID and event counters in Members and Read RAID metadata.',
+                'Check RAID history, disk health and consistency again after any ongoing operation ends.'
+            ]} if row['assessment'] != 'active' or raid_mismatch(row) or row['action'] in OPERATIONS else {}),
             **({'Affected': affected} if affected else {}),
             **(filesystem_impact_detail(impact) if impact is not None else {}),
             **(raid_service_detail(row['service_impact']) if 'service_impact' in row else {}),
@@ -276,7 +326,7 @@ def decisions(data):
 def raid_order(raid):
     rank = {'degraded': 1, 'inactive': 2, 'unknown': 3, 'active': 4}
     return sorted(raid['arrays'], key=lambda row: 0 if row['array_state'] == 'broken'
-                  else rank[row['assessment']])
+                  else 2 if raid_mismatch(row) else rank[row['assessment']])
 
 
 def storage_decisions(source):
@@ -287,7 +337,7 @@ def storage_decisions(source):
     if (raid := source.get('raid')) is not None:
         arrays = raid['arrays']
         attention = sum(row['assessment'] in {'degraded', 'inactive'} or row['array_state'] == 'broken'
-                        for row in arrays)
+                        or raid_mismatch(row) for row in arrays)
         assessment = ('Review' if attention else 'Gap' if raid['state'] == 'unavailable' else
                       'Partial' if raid['state'] == 'partial' else 'Info')
         value = (f'{len(arrays)} visible' if arrays else 'None visible' if raid['state'] == 'available'
@@ -319,6 +369,8 @@ def storage_decisions(source):
         detail = filesystem_detail(row, source)
         values = row['capacity']
         value = 'Space ' + percent(values['user_used_percent']) + ' | inodes ' + percent(values['inode_used_percent'])
+        if count := (row.get('ext4') or {}).get('errors_count'):
+            value = f'ext4 retained errors {count} | ' + value
         result.append(Decision(row['target'], value, filesystem_assessment(row), detail['Observed'], row, detail, 'filesystem'))
     return result
 

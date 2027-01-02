@@ -28,8 +28,9 @@ class StoragePresentationTests(unittest.TestCase):
         var = next(row for row in fs['rows'] if row['target'] == '/var')
         var['capacity'] = capacity(fs_values(35, 97))
         _, rows = page_table(STORAGE, data, Settings())
-        self.assertEqual(['raid_array', 'filesystem', 'raid_arrays', 'disks', 'filesystems'], [row.kind for row in rows])
-        array, mount, raid, disks, filesystems = rows
+        self.assertEqual(['raid_array', 'filesystem', 'raid_arrays', 'disks', 'disk_history', 'filesystems'], [row.kind for row in rows])
+        array, mount, raid, disks, history, filesystems = rows
+        self.assertIn('recording status', history.cells[2])
         self.assertIs(data['disks'], disks.original)
         self.assertIs(array.original, fs['raid']['arrays'][0])
         self.assertIn('No guaranteed margin', array.cells)

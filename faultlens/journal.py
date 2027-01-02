@@ -55,6 +55,7 @@ PODMAN_EXECUTABLES = ('/usr/bin/podman', '/bin/podman', '/usr/local/bin/podman')
 DOCKERD_EXECUTABLES = ('/usr/bin/dockerd', '/bin/dockerd', '/usr/sbin/dockerd', '/usr/local/bin/dockerd')
 CRON_EXECUTABLES = ('/usr/sbin/cron', '/usr/sbin/crond', '/sbin/cron', '/sbin/crond')
 NETWORKD_EXECUTABLES = ('/usr/lib/systemd/systemd-networkd', '/lib/systemd/systemd-networkd')
+RCLONE_EXECUTABLES = ('/usr/bin/rclone', '/usr/local/bin/rclone', '/bin/rclone')
 SMARTD_EXECUTABLES = ('/usr/sbin/smartd', '/sbin/smartd', '/usr/local/sbin/smartd')
 NFT_EXECUTABLES = ('/usr/sbin/nft', '/usr/bin/nft', '/sbin/nft', '/usr/local/sbin/nft')
 
@@ -293,7 +294,7 @@ def entries(text: str, boot_id: str, *, validator=None) -> tuple[list[Entry], bo
         else:
             reported_errno = None
         executable = item.get('_EXE')
-        if executable not in (*CRON_EXECUTABLES, *NETWORKD_EXECUTABLES, *SMARTD_EXECUTABLES):
+        if executable not in (*CRON_EXECUTABLES, *NETWORKD_EXECUTABLES, *SMARTD_EXECUTABLES, *RCLONE_EXECUTABLES):
             executable = None
         hostname = item.get('_HOSTNAME')
         if not isinstance(hostname, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,252}', hostname):

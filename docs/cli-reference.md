@@ -23,6 +23,7 @@ Run as the current user with existing source permissions. With no command,
 | `faultlens history` | Accessible boot listing |
 | `faultlens incidents` | Bounded summaries from retained boots |
 | `faultlens diagnose` | Technical single-boot compatibility reader |
+| `faultlens record-disk-health [--json]` | Save one set of supported SMART and NVMe readings for Storage |
 | `faultlens verify-http-trace` | Run both bundled shared-socket checks using existing systemd and eBPF access |
 | `faultlens --help` / `--version` | Options / application version |
 
@@ -412,6 +413,68 @@ and after the read. ATA uses the standby guard and skips the read if the power
 mode cannot be checked. An unavailable reading is distinct from a device
 reporting a pass. Device health is current evidence and cannot identify the
 cause of a historical storage fault.
+
+### Record disk health
+
+```sh
+faultlens record-disk-health --json
+```
+
+This explicit local write checks up to 64 listed disks one at a time using
+existing permissions. It skips unsupported or ambiguous identities and
+uses the same power-state guards as **Storage → Check all disks**.
+The only optional flag is `--json`. Exit status 0 means at least one
+new reading was saved. Check `disks_recorded`, `disks_missed`,
+`disks_excluded` and `inventory` for partial coverage. Exit status 1 means
+no new reading or an inventory or archive error. A completed attempt can
+update the last-run summary even if every disk was skipped.
+
+The optional [daily user timer](user-manual.md#daily-disk-recording) runs
+this command. Both use the effective account's private disk history.
+**Storage → Disk history → Recording** reports timer state separately
+from the latest recorder attempt and actual measurements.
+
+### Storage incidents and backup reports
+
+The status JSON includes `filesystems.rows[].ext4` for sampled ext4 mounts.
+A null reading indicates unavailable evidence. A non-null reading carries
+`errors_count` and nullable first and last error times in Unix seconds.
+`filesystems.raid.arrays[].consistency` reports the policy, last action,
+mismatch count in sectors and assessment when the array snapshot is stable.
+Zero does not certify completion.
+
+In `faultlens investigate --json`, review these fields together.
+
+- `raid_history.events` includes kernel check and repair starts, interruptions
+  and completions. Member losses can include a `storage_assessment`.
+- `storage_incidents.events` retains up to 32 recent reports with journal
+  references. Preceding signals must be strictly earlier within 120 seconds
+  on the same boot. A retained ext4 error count has no inferred failure time.
+- `backup_evidence` lists up to 24 outcomes plus the latest reported
+  completion and failure in the selected scope. Completion requires an
+  explicit supported message from a backup or rclone service. A conflicting
+  invocation is excluded. `restore_verified` stays false because no restore
+  is attempted.
+
+With event searches enabled, an additional bounded journal query selects
+`_COMM=rclone` under the same boot and period filters. The analysis requires
+a recognized executable path. Investigate substitutes fixed classifications
+for rclone message bodies before retaining partitions. Other journal sources
+can still contain sensitive information. Review output before sharing.
+
+### Disk measurements before a RAID member loss
+
+`faultlens investigate --mode now --json` includes
+`raid_history.events[].pre_failure_health` for member disables and rebuilds
+linked to one such event. The selected journal window determines which
+events appear. The separate disk comparison looks back seven days from
+`disabled_at_us`, excluding that instant and all later measurements.
+The same rule applies to selected periods and previous boots.
+
+Read `trend`, `confidence`, `reason` and `limits` together. The count covers
+matching saved checks. Up to four selected samples preserve the relevant
+change and latest pair. A missing trend does not imply a healthy member.
+No live disk read is triggered. See the [RAID example](user-manual.md#did-the-disk-get-worse-before-it-dropped-out).
 
 ## Practical network investigation
 

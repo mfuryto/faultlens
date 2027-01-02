@@ -6,6 +6,7 @@ faultlens/_firewall_log.py
 faultlens/_system_exec.py
 faultlens/acceptance_context.py
 faultlens/atop.py
+faultlens/backup_evidence.py
 faultlens/candidate_review.py
 faultlens/cli.py
 faultlens/collectors.py
@@ -20,7 +21,9 @@ faultlens/coverage.py
 faultlens/crash_presentation.py
 faultlens/current_views.py
 faultlens/device_health.py
+faultlens/disk_history.py
 faultlens/disk_inventory.py
+faultlens/disk_recording.py
 faultlens/dns_investigation.py
 faultlens/docker_dns.py
 faultlens/docker_event_journal.py
@@ -81,6 +84,7 @@ faultlens/pstore.py
 faultlens/pstore_archive.py
 faultlens/raid_disk_history.py
 faultlens/raid_filesystems.py
+faultlens/raid_health_trend.py
 faultlens/raid_history.py
 faultlens/raid_identity.py
 faultlens/raid_identity_archive.py
@@ -117,6 +121,7 @@ faultlens/ssh.py
 faultlens/ssh_presentation.py
 faultlens/ssh_statistics.py
 faultlens/storage_association.py
+faultlens/storage_incidents.py
 faultlens/sysstat_history.py
 faultlens/system_changes.py
 faultlens/systemd_changes.py

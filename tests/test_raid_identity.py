@@ -47,6 +47,8 @@ class RaidIdentityTests(unittest.TestCase):
         self.assertEqual(1, detail(new_loss)['Reports excluded by disk identity'])
         self.assertEqual([], result['reports'])
         self.assertEqual([], new_loss['disk_link']['io_errors'])
+        self.assertEqual([], new_loss['storage_assessment']['preceding'])
+        self.assertEqual('Block I/O error', old_loss['storage_assessment']['preceding'][0]['signal'])
         row, = events(registered(2), smart_record(WARNING, 4), registered(9, serial='DISK-B', wwn=NEW),
                       smart_record('ATA error count increased from 0 to 1', 11), disabled(14))
         self.assertEqual('Supported', row['historical_health']['status'])

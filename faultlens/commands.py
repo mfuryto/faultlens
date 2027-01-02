@@ -121,8 +121,14 @@ CATALOG = {
     Command.ATOP_SERVICE: ("systemctl", ("is-active", "atop.service", "--no-pager")),
 }
 EVENT_FILTERS = {
+    'backup_events': ('_COMM=rclone',),
     'kernel_warnings': ('--priority=warning', '_TRANSPORT=kernel'),
-    'raid_events': (r'--grep=^(md/raid[0-9]*:.*: Disk failure on |md: (recovery of RAID array |resync of RAID array |[^ ]+ stopped\.)'
+    'raid_events': (r'--grep=^(md/raid[0-9]*:.*: Disk failure on |md: (recovery of RAID array |resync of RAID array |(data-)?(check|repair) of RAID array |[^ ]+: (data-)?(check|repair) (done|interrupted)|[^ ]+ stopped\.)'
+                    r'|ata[0-9.]+: (hard resetting link|soft resetting link|SATA link down|exception Emask)'
+                    r'|usb [0-9.-]+: (reset |USB disconnect)|sd [0-9:]+: .*Sense Key : Medium Error|critical medium error, dev '
+                    r'|(DMAR|AMD-Vi|iommu|IOMMU): .*(fault|FAULT|DMA .*error)'
+                    r'|EXT4-fs (error |\([^ ]+\): (Remounting filesystem read-only|error count since last fsck|.*aborted journal))'
+                    r'|Aborting journal on device |JBD2: (Error |Detected IO errors |I/O error )'
                     r'|(blk_update_request: )?I/O error, dev |Buffer I/O error on dev '
                     r'|nvme[0-9]+(n[0-9]+: .* @ LBA |: I/O .* timeout)|nvme nvme[0-9]+: I/O .* timeout'
                     r'|Device: [^,]+, (FAILED SMART|Failed SMART|[0-9]+ (Currently|Total|Offline)|ATA error count increased'
@@ -294,6 +300,9 @@ class CommandRunner:
     def read_docker_recorder_state(self):
         return self._read_user_recorder_state('faultlens-docker-network.timer', 'faultlens-docker-network.service',
                                               'faultlens-docker-network-watch.service')
+
+    def read_disk_recorder_state(self):
+        return self._read_user_recorder_state('faultlens-disk-health.timer', 'faultlens-disk-health.service')
 
     def read_raid_recorder_state(self):
         return self._read_user_recorder_state('faultlens-raid-identity.timer', 'faultlens-raid-identity.service')

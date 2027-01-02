@@ -14,6 +14,16 @@ ATA = re.compile(r'sd[a-z]{1,5}\Z')
 NVME = re.compile(r'(nvme[0-9]{1,5})n[0-9]{1,5}\Z')
 DEVICE_ID = re.compile(r'[1-9][0-9]{0,9}:[0-9]{1,10}\Z')
 NATIVE_FILESYSTEMS = {'ext2', 'ext3', 'ext4', 'f2fs', 'xfs'}
+ATA_ATTRIBUTES = {5: 'Reallocated_Sector_Ct', 197: 'Current_Pending_Sector', 198: 'Offline_Uncorrectable'}
+METRIC_BOUNDS = {
+    'ata': {'temperature': (-100, 250), **dict.fromkeys(ATA_ATTRIBUTES.values(), (0, 2**48-1))},
+    'nvme': {
+        'critical_warning': (0, 255), 'temperature': (-100, 250), 'available_spare': (0, 100),
+        'available_spare_threshold': (0, 100), 'percentage_used': (0, 255),
+        'media_errors': (0, 2**128-1), 'num_err_log_entries': (0, 2**128-1),
+        'unsafe_shutdowns': (0, 2**128-1),
+    },
+}
 ATA_SECTOR_WARNING = 'ATA reports pending or offline uncorrectable sectors.'
 NVME_MEDIA_WARNING = 'NVMe reports accumulated media or data-integrity errors.'
 NVME_WARNINGS = (
@@ -153,12 +163,7 @@ def evidence(raw, exit_status, protocol):
     passed = data.get('smart_status', {}).get('passed')
     if protocol == 'nvme':
         log = data.get('nvme_smart_health_information_log', {})
-        for key, low, high in (
-            ('critical_warning', 0, 255), ('temperature', -100, 250), ('available_spare', 0, 100),
-            ('available_spare_threshold', 0, 100), ('percentage_used', 0, 255),
-            ('media_errors', 0, 2**128-1), ('num_err_log_entries', 0, 2**128-1),
-            ('unsafe_shutdowns', 0, 2**128-1),
-        ):
+        for key, (low, high) in METRIC_BOUNDS[protocol].items():
             value = log.get(key)
             if type(value) is int and low <= value <= high:
                 metrics[key] = value
@@ -173,8 +178,7 @@ def evidence(raw, exit_status, protocol):
         if type(raw_temperature) is int and -100 <= raw_temperature <= 250:
             metrics['temperature'] = raw_temperature
         attributes = data.get('ata_smart_attributes', {}).get('table', [])
-        known = {5: 'Reallocated_Sector_Ct', 197: 'Current_Pending_Sector', 198: 'Offline_Uncorrectable'}
-        for identity, name in known.items():
+        for identity, name in ATA_ATTRIBUTES.items():
             rows = [row for row in attributes if isinstance(row, dict) and row.get('id') == identity and row.get('name') == name]
             if len(rows) == 1:
                 value = rows[0].get('raw', {}).get('value')
@@ -278,7 +282,9 @@ def collect(selector, runner=None, *, mount_id=None, raid_member=None, disk=None
         state, reason, metrics, warnings = evidence(native.stdout, native.returncode, target.protocol)
     except (OSError, ValueError, AttributeError, TypeError, RecursionError):
         return {**result, 'reason': 'The returned health evidence or device identity could not be validated.'}
-    return {**result, 'state': state, 'reason': reason, 'metrics': metrics, 'warnings': warnings}
+    # The start of a slow read cannot establish that it completed before an incident.
+    return {**result, 'state': state, 'reason': reason, 'metrics': metrics, 'warnings': warnings,
+            'checked_at_us': time.time_ns() // 1000}
 
 
 def detail(report):

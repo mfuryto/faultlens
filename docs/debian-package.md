@@ -97,6 +97,12 @@ separately can have their own service side effects; they are not installed by th
 package. Keep the previous `.deb` if a manual rollback is needed; do not assume an
 APT repository exists. Future updates must use a newer version for normal upgrades.
 
+The optional [disk health timer](user-manual.md#daily-disk-recording)
+ships disabled. Use `faultlens record-disk-health` to verify existing
+`smartctl` access under the same account that opens Storage. Enable daily
+checks with `systemctl --user enable --now faultlens-disk-health.timer`.
+Disable the timer before package removal.
+
 `sudo apt remove faultlens` or `sudo apt purge faultlens` removes package-managed files.
 User preferences and locally collected evidence are outside the package manifest and
 are preserved. Removal does not authorize deleting user data or changing logging.

@@ -1,0 +1,10 @@
+[Unit]
+Description=Record daily SMART and NVMe measurements for FaultLens
+
+[Timer]
+OnCalendar=daily
+Persistent=yes
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

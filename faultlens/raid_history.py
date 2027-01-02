@@ -16,16 +16,21 @@ ARRAY_NAME = r'md(?:[0-9]{1,10}|_[A-Za-z0-9_.-]{1,60})'
 DISABLED = re.compile(rf'md/raid[0-9]*:(?P<array>{ARRAY_NAME}): Disk failure on '
                       rf'(?P<member>{DEVICE_NAME}), disabling device\.'
                       r'(?:\nmd/raid[0-9]*:(?P=array): Operation continuing on [0-9]+ devices\.)?')
+SCRUB_START = re.compile(rf'md: (?:data-)?(check|repair) of RAID array ({ARRAY_NAME})')
+SCRUB_END = re.compile(rf'md: ({ARRAY_NAME}): (?:data-)?(check|repair) (done|interrupted)\.')
 START = re.compile(rf'md: (recovery|resync) of RAID array ({ARRAY_NAME})')
 STOPPED = re.compile(rf'md: ({ARRAY_NAME}) stopped\.')
 TITLES = {'member_disabled': 'Member disabled', 'recovery_started': 'Rebuild started or resumed',
           'resync_started': 'Resync started or resumed'}
+for action in ('check', 'repair'):
+    for outcome in ('started', 'done', 'interrupted'):
+        TITLES[action + '_' + outcome] = 'Consistency ' + action + ' ' + outcome
 DISK_WINDOW_US = 120_000_000
 REBUILD_WINDOW_US = 600_000_000
 MAX_EVENTS = 64
 MAX_EVIDENCE = 4
-SCOPE = ('Only retained kernel and smartd journal reports in the selected boot and time range are used. '
-         'Disk identity depends on journaled WWNs or serial numbers. Current membership and physical disk failure are unverified.')
+SCOPE = ('RAID events come from the selected boot and time range. Separate saved disk measurements can '
+         'precede that range. Current membership and the cause of a member loss remain unverified.')
 
 
 def classify(record):
@@ -38,6 +43,10 @@ def classify(record):
     message = record['message'].removesuffix('\n')
     if match := DISABLED.fullmatch(message):
         return 'member_disabled', match['array'], match['member']
+    if match := SCRUB_START.fullmatch(message):
+        return match[1] + '_started', match[2], None
+    if match := SCRUB_END.fullmatch(message):
+        return match[2] + '_' + match[3], match[1], None
     if match := START.fullmatch(message):
         return match[1] + '_started', match[2], None
     if match := STOPPED.fullmatch(message):
@@ -181,6 +190,11 @@ def boot_events(records, identities, archived, archive_status, *, boot_id, cover
             elif kind == 'recovery_started':
                 others = [row for row in history if row[2] is not evidence]
                 status, reason, disables, linked, historical_member = rebuild_link(evidence, others, errors, identities)
+            elif kind.startswith(('check_', 'repair_')):
+                reason = 'The kernel reported a consistency operation. Its mismatch count and data integrity are unverified.'
+                if kind.endswith('_interrupted'):
+                    reason = 'The operation was interrupted. A later successful full check is unverified.'
+                status, linked = 'Unknown', []
             else:
                 status, reason, linked = 'Unknown', 'A resync may run for reasons unrelated to disk failure.', []
             member_event = disables[0] if historical_member and disables else evidence
@@ -207,8 +221,9 @@ def boot_events(records, identities, archived, archive_status, *, boot_id, cover
                                  'evidence_truncated': max(len(linked), len(disables)) > MAX_EVIDENCE}}
 
 
-def build(data, captured, runner, *, now_us):
+def build(data, captured, runner, *, now_us, storage_inputs=None):
     from .raid_recording_status import collect as recording_status
+    from .raid_health_trend import attach
 
     archived, archive_status = load_archive()
     events = []
@@ -230,6 +245,8 @@ def build(data, captured, runner, *, now_us):
         unreadable |= boot_unreadable
         sources.append(('raid_events', accepted))
         records, identities, disagreement = boot_records(sources)
+        if storage_inputs is not None:
+            storage_inputs[boot_id] = accepted, identities
         conflicts |= disagreement
         events.extend(boot_events(records, identities, archived, archive_status, boot_id=boot_id,
                                   coverage=data['query_coverage'].get('raid_events', {}),
@@ -249,7 +266,9 @@ def build(data, captured, runner, *, now_us):
         gaps.append('Only the most recent RAID events by journal receipt time are shown.')
         events = sorted(events, key=lambda row: row['raid_report']['reference']['realtime_us'])[-MAX_EVENTS:]
     events.sort(key=lambda row: (row['raid_report']['reference']['boot_id'], stamp(row['raid_report'])))
+    measurement_scope = attach(events, now_us)
     return {'state': 'partial' if gaps else 'available', 'events': events, 'scope': SCOPE,
+            'disk_measurement_scope': measurement_scope,
             'identity_archive': archive_status,
             'identity_recording': recording_status(runner, data, archived, archive_status, now_us=now_us),
             'current_device_health': {'state': 'not_requested', 'scope': CURRENT_SCOPE},
@@ -263,6 +282,9 @@ def event_cells(row):
     status = row['disk_link']['status']
     if health.get('status') in {'Supported', 'Possible', 'Uncertain'}:
         status = f"{status} · SMART/NVMe {health['status']}"
+    trend = row.get('pre_failure_health')
+    if trend and trend['trend'] != 'Unknown':
+        status = f"{trend['trend']} ({trend['confidence']}) | I/O {status}"
     return (utc(evidence['reference']['realtime_us']), device, TITLES[row['event']], status)
 
 
@@ -282,6 +304,8 @@ def coverage_detail(history):
 
     view = {'Evidence scope': history['scope'],
             'Journal coverage gaps': history['gaps'] or ['No source gap flagged. Journal completeness remains unknown.']}
+    if scope := history.get('disk_measurement_scope'):
+        view['Saved disk measurements'] = scope
     if recording := history.get('identity_recording'):
         view.update(recording_detail(recording))
     elif archive := history.get('identity_archive'):
@@ -290,6 +314,9 @@ def coverage_detail(history):
 
 
 def detail(row):
+    from .raid_health_trend import detail as trend_detail
+
+    trend = row.get('pre_failure_health')
     dependency = row['disk_link']
     evidence = row['raid_report']
     historical = row.get('historical_health')
@@ -305,7 +332,15 @@ def detail(row):
         return (f"{utc(item['realtime_us'])} | {item['array']} / {item['member']} | {identifiers}"
                 f" | boot {item['boot_id']}" + (f" | {item['match']}" if 'match' in item else ''))
 
+    measurements = trend_detail(trend) if trend else {}
+    if assessment := row.get('storage_assessment'):
+        from .storage_incidents import explanation
+        measurements['Other possible explanations'] = explanation(assessment)
+    if row['event'].startswith(('check_', 'repair_')):
+        measurements['First check'] = 'Look for a later completion in this boot and inspect the current mismatch count separately.'
+    measurements.setdefault('First check', 'Review the named member and nearby disk or controller reports in the same boot.')
     return {'Event': TITLES[row['event']], 'Array': row['array'], 'Member': row['member'] or 'Not reported',
+            **measurements,
             'Journal receipt (UTC)': utc(evidence['reference']['realtime_us']), 'Boot ID': evidence['reference']['boot_id'],
             'Related disk error': dependency['status'], 'What it means': dependency['reason'],
             **({'Data coverage': gaps} if gaps else {}),
@@ -322,5 +357,4 @@ def detail(row):
                 'Historical SMART/NVMe reports': [item['kind'] + ' | ' + message(item) for item in historical['reports']],
                 **({'Reports excluded by disk identity': historical['identity_excluded_count']}
                    if historical.get('identity_excluded_count') else {}),
-                'Current device health': 'Not checked in this investigation. ' + CURRENT_SCOPE} if historical else {}),
-            'First check': 'Review the named member and nearby disk or controller reports in the same boot.'}
+                'Current device health': 'Not checked in this investigation. ' + CURRENT_SCOPE} if historical else {})}

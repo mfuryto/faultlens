@@ -125,6 +125,19 @@ def read_sync(md, action):
     return after, sync_status(action, after, speed, limit)
 
 
+def consistency(md, action, level):
+    if level in {'linear', 'raid0'}:
+        return {'state': 'not_applicable', 'mismatch_sectors': None, 'policy': None, 'last_action': None}
+    policy = attribute(md, 'consistency_policy', lambda text: match(text, TOKEN))
+    previous = attribute(md, 'last_sync_action', lambda text: match(text, TOKEN))
+    first = attribute(md, 'mismatch_cnt', natural)
+    last = attribute(md, 'mismatch_cnt', natural)
+    count = first if first == last else None
+    state = ('mismatch' if count else 'in_progress' if action in {'check', 'repair', 'resync'}
+             else 'unknown' if count is None else 'zero_reported')
+    return {'state': state, 'mismatch_sectors': count, 'policy': policy, 'last_action': previous}
+
+
 def read_array(name, sys_root, boot=None):
     row = {'name': name, 'device': None, 'level': None, 'array_state': None, 'expected_members': None,
            'degraded_members': None, 'action': None, 'members': [], 'members_complete': False,
@@ -152,6 +165,7 @@ def read_array(name, sys_root, boot=None):
                         pass
             operation = snapshot['action']
             measured, sync = read_sync(md, operation)
+            check = consistency(md, operation, snapshot['level'])
             stable = (topology(md) == snapshot and os.path.samestat(link.stat(), before)
                       and os.path.samestat((device / 'md').stat(), md_before))
         row.update(snapshot)
@@ -164,6 +178,7 @@ def read_array(name, sys_root, boot=None):
     for member in row['members']:
         member['disk_link'] = links.get(member['name'])
     row['kernel_identity'] = [before.st_dev, before.st_ino, md_before.st_dev, md_before.st_ino]
+    row['consistency'] = check
     row['progress'] = measured
     row['sync'] = sync
     if (operation in ACTIONS - {'idle', 'frozen', 'delayed'} and measured is None
@@ -330,5 +345,18 @@ def validate(report):
                                  delayed=sync['state'] == 'paused' and sample is None)
             if sync != parsed:
                 raise ValueError('Inconsistent RAID sync status')
+        if 'consistency' in row:
+            check = row['consistency']
+            count = check['mismatch_sectors']
+            if count is not None:
+                counter(count)
+            for key in ('policy', 'last_action'):
+                if check[key] is not None:
+                    match(check[key], TOKEN)
+            expected = ('not_applicable' if row['level'] in {'linear', 'raid0'} else
+                        'mismatch' if count else 'in_progress' if row['action'] in {'check', 'repair', 'resync'}
+                        else 'unknown' if count is None else 'zero_reported')
+            if check['state'] != expected or expected == 'not_applicable' and count is not None:
+                raise ValueError('Inconsistent RAID mismatch assessment')
         if 'redundancy' in row and row['redundancy'] != redundancy(row):
             raise ValueError('Inconsistent RAID redundancy assessment')

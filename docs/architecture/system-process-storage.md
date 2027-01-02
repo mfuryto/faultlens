@@ -114,6 +114,76 @@ reported pass can still warrant follow-up. Tests use [simulated disk
 topology](../../tests/test_disk_inventory.py) and [mixed health reports
 and cancellation](../../tests/test_disk_checks.py).
 
+## Disk health history
+
+[Disk history](../../faultlens/disk_history.py) matches manual checks and
+recorder observations to the current Storage disk inventory. The archive is
+independent of the status report, journal and RAID identity recorder.
+**Save readings** and `record-disk-health` share an atomic merge. Points
+hold validated numeric fields, device name, protocol, verdict, original
+check time, recorder origin and a SHA-256 digest of the identity fields. A recognized
+WWN, EUI or NVMe namespace UUID must be unique among listed disks. Protocol,
+model and size fields must also agree across observations. With no recognized
+stable ID, the digest uses the complete boot-scoped binding including disk
+sequence. Duplicate stable IDs block the match.
+
+Each pair uses adjacent samples and the fields present in both. Decreasing
+cumulative counters make the interval uncertain. Newly set NVMe warning bits
+are identified even if the numeric mask falls. Wear and contextual counters
+remain separate from media errors. The view reports past increases and dates
+without assuming continuous coverage or predicting failure.
+
+The effective user's private state directory holds `faultlens/disk-health.json`
+(mode 0600, 4 MiB limit). Writes take a nonblocking directory lock, reread the
+file, merge new checks and replace it atomically. The latest 4,096 points
+within 90 days are retained at save time. Older points are ignored on read.
+Unsafe, malformed or future-dated archives block the operation. See the
+[simulated history and UI tests](../../tests/test_disk_history.py).
+
+The [daily recorder](../../faultlens/disk_recording.py) checks verified
+bindings sequentially with the same identity rechecks, standby handling
+and timeouts as manual checks. The user service runs at local midnight
+with a six-minute deadline. It has no elevated privileges. A failed or
+skipped read never becomes a zero measurement. The archive keeps one
+bounded last-attempt summary with outcomes by identity and a count of
+excluded disks. Older archives without recorder fields remain readable.
+A TUI save preserves that summary.
+
+Storage reads only the two fixed user units through the bounded recorder
+query. Timer activation, service result, last CLI attempt and actual saved
+points are independent. Coverage uses recorder points for each current
+identity, including explicit CLI runs. A gap spans more than 30 hours
+between points or from the latest point to now. The detail reports the
+total and up to five recent intervals. Missing history before the first
+retained point is unknown. See [recorder tests](../../tests/test_disk_recording.py).
+
+## Disk measurements before a RAID member loss
+
+[RAID trend analysis](../../faultlens/raid_health_trend.py) reads the
+effective account's validated Storage archive once when a retained event
+identifies a disabled member. It anchors rebuilds to the earlier disable.
+It compares up to seven days of saved manual and recorder readings strictly
+before journal receipt, independently of the selected journal window.
+New readings use check completion time. Both timestamps rely on the host
+wall clock. A change between samples cannot be placed more precisely.
+
+New disk points can include a separate digest of the normalized WWN or EUI.
+A verified RAID binding can also retain the exact Storage series key from
+the whole disk, including the boot-scoped binding where applicable. The
+binding must precede the disable in both clocks, meet the existing 30-minute
+same-boot and array-stop limits and agree with journal identifiers.
+A serial-only journal match also requires the same model. Multiple matching
+series or conflicting identifiers prevent assignment. Older points without
+a WWN digest require an independent link to their exact series key.
+
+Only the comparison summary and up to four relevant samples are attached
+to an event. Rising errors, earlier increases and wear use the Storage
+comparison rules. Gaps over 30 hours, incomplete readings, controller scope
+and uncertain identity limit the interpretation. Neither the journal
+SMART assessment nor the root cause is upgraded by this comparison.
+[Regression cases](../../tests/test_raid_health_trend.py) cover replacements,
+timing, identity conflicts and the terminal view.
+
 ## RAID filesystem dependencies
 
 For a mounted block device, FaultLens starts at the mount's major and minor

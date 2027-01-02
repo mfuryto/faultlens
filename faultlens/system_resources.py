@@ -58,6 +58,16 @@ def validate(data,kind):
             for key in ('target','root','device','filesystem_type','mount_source','mount_options','super_options'):
                 if not isinstance(row[key],str) or len(row[key])>4096:raise ValueError('Invalid mount metadata')
             if type(row['read_only']) is not bool or row['state'] not in {'available','not_probed','unavailable'}:raise ValueError('Invalid mount state')
+            if (ext := row.get('ext4')) is not None:
+                if (row['filesystem_type'] != 'ext4' or row['state'] != 'available' or not isinstance(ext, dict)
+                        or set(ext) != {'errors_count', 'first_error_time', 'last_error_time'}):
+                    raise ValueError('Invalid ext4 evidence')
+                counter(ext['errors_count'])
+                times = [ext[key] for key in ('first_error_time', 'last_error_time') if ext[key] is not None]
+                for value in times:
+                    counter(value)
+                if times and (not ext['errors_count'] or not all(times) or times != sorted(times)):
+                    raise ValueError('Inconsistent ext4 times')
             if row['state']=='available':
                 capacity=row['capacity']
                 for key in ('total_bytes','available_bytes','available_inodes'):counter(capacity[key])

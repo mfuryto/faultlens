@@ -83,6 +83,9 @@ def disk_inventory_entries(source):
         entries.append(Entry(('Check all disks', 'Run check', f'{supported} of {count} listed | SMART and NVMe'),
                              source, {'What it means': 'Enter reads supported disks one at a time. Esc stops the check.'},
                              'check_disks'))
+    entries.append(Entry(('Disk history', 'Compare', 'SMART and NVMe trends, recording status and gaps'),
+                         source, {'What it means': 'Compare disk checks with saved measurements.'},
+                         'disk_history'))
     return entries
 
 
@@ -97,7 +100,7 @@ def disk_rows(source, checks):
 
 
 def storage_table(data):
-    from .system_resource_views import raid_detail, raid_operation, raid_order, storage_decisions
+    from .system_resource_views import raid_detail, raid_mismatch, raid_operation, raid_order, storage_decisions
 
     columns = ('Storage', 'Assessment', 'Current reading')
     source = data.get('filesystems')
@@ -110,13 +113,18 @@ def storage_table(data):
     raid = source.get('raid')
     if raid is not None:
         for array in raid_order(raid):
-            if array['assessment'] == 'active' and array['array_state'] != 'broken' and array['action'] in (None, 'idle'):
+            if not raid_mismatch(array) and array['assessment'] == 'active' and array['array_state'] != 'broken' and array['action'] in (None, 'idle'):
                 continue
             detail = raid_detail(array, raid)
             value = detail['Remaining redundancy']
             if array['action'] not in (None, 'idle'):
                 value = raid_operation(array) + ' | ' + value
-            highlights.append(Entry((detail['Array'], detail['Condition'], value), array, detail, 'raid_array'))
+            condition = detail['Condition']
+            if raid_mismatch(array):
+                value = f"Mismatch count {array['consistency']['mismatch_sectors']} sectors | " + value
+                if condition == 'Active':
+                    condition = 'Review'
+            highlights.append(Entry((detail['Array'], condition, value), array, detail, 'raid_array'))
     for row in storage_decisions(source):
         if row.kind == 'filesystem':
             highlights.append(Entry((row.label, row.assessment, row.value), row.original, row.detail, row.kind))
@@ -135,7 +143,7 @@ def storage_table(data):
 
 
 def storage_coverage(entries):
-    inventories = [row for row in entries if row.kind not in {'raid_array', 'filesystem', 'check_disks'}]
+    inventories = [row for row in entries if row.kind not in {'raid_array', 'filesystem', 'check_disks', 'disk_history'}]
     issues = [row.cells[0] for row in inventories if row.cells[1] in {'Gap', 'Partial'}]
     notes = []
     arrays = [row for row in entries if row.kind == 'raid_array']
@@ -144,9 +152,15 @@ def storage_coverage(entries):
         notes.append('RAID needs review')
     elif any(row.original['assessment'] == 'unknown' for row in arrays):
         notes.append('RAID state uncertain')
+    elif any(row.original.get('consistency', {}).get('state') == 'mismatch' for row in arrays):
+        notes.append('RAID consistency needs review')
     elif arrays:
         notes.append('RAID operation reported')
-    if any(row.kind == 'filesystem' for row in entries):
+    from .system_resource_views import capacity_assessment
+    mounts = [row.original for row in entries if row.kind == 'filesystem']
+    if any((row.get('ext4') or {}).get('errors_count') for row in mounts):
+        notes.append('Retained ext4 errors')
+    if any(capacity_assessment(row) in {'Critical', 'Review'} for row in mounts):
         notes.append('High space or inode use')
     if issues:
         notes.append('Incomplete coverage for ' + ', '.join(issues))
@@ -656,12 +670,22 @@ def workflow_entries(data,settings,*,actions=True,expanded=False):
         rows.append(Entry(('System changes',f'{count} retained' if count else 'No changes retained',
                           'Package, service, configuration and container history','Review changes and incident links'),
                           changes,kind='system_changes',context=data))
+    if incidents := data.get('storage_incidents', {}).get('events'):
+        from .storage_incidents import detail as incident_detail
+        latest = incidents[0]
+        rows.append(Entry(('Storage incidents', latest['event'], latest['device'],
+                           'Compare timing and evidence'), data['storage_incidents'], incident_detail(data['storage_incidents'])))
     if raid := data.get('raid_history'):
         count = len(raid['events'])
         rows.append(Entry(('RAID history', 'Coverage gaps' if raid['gaps'] else 'Journal reviewed',
                            f'{count} retained events' if count else 'No supported events retained',
                            'Review events and data coverage'), raid, {'Scope': raid['scope']},
                           'raid_history', context=data))
+    if backup := data.get('backup_evidence'):
+        from .backup_evidence import detail as backup_detail
+        recent = backup['events'][0]['result'] if backup['events'] else 'No supported outcome retained'
+        rows.append(Entry(('Backup evidence', backup['assessment'], recent, 'Check job, transfer and restore scope'),
+                          backup, backup_detail(backup)))
     if recording := data.get('docker_network_recording'):
         from .docker_recording_status import detail as recording_detail
 

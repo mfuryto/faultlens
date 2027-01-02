@@ -33,6 +33,7 @@ def literal(value):
     styles={'critical':'bold red','warning':'yellow','unavailable':'dim','partial':'yellow',
             'Allowed':'green','Blocked':'bold red','Source dependent':'yellow','Address/interface dependent':'yellow','Unresolved':'yellow','No INPUT chains':'cyan',
             'Interface dependent':'yellow','Source/interface dependent':'yellow',
+            'Worsening':'bold red','Earlier rise':'yellow','Wear':'cyan',
             'available':'green','normal':'green','Critical':'bold red','Review':'yellow','Gap':'yellow','Partial':'yellow','Measured':'cyan','Warning':'bold red','Uncertain':'yellow','Degraded':'yellow','Inactive':'yellow','Broken':'bold red','Confirmed':'cyan','Possible':'yellow','Unknown':'dim'}
     return Text(json.dumps(str(value),ensure_ascii=True)[1:-1],style=styles.get(str(value),''))
 
@@ -894,6 +895,13 @@ class SourceDialog(ModalScreen):
         event.stop(); self.app.open_entry(self.entries[int(event.row_key.value)],self.data)
 
     def on_data_table_row_highlighted(self, event):
+        if self.entry.kind == 'raid_history' and event.row_key.value is not None:
+            event.stop()
+            detail = self.entries[int(event.row_key.value)].detail
+            change = detail.get('Before member loss')
+            hint = ('Before member loss | ' + change if change else
+                    'No single disabled member identified. Open the event for journal evidence.')
+            self.query_one('#source-hint', Static).update(literal(hint))
         if self.entry.kind == 'raid_arrays' and event.row_key.value is not None:
             event.stop()
             detail = self.entries[int(event.row_key.value)].detail
@@ -1199,6 +1207,125 @@ class RaidMetadataDialog(ModalScreen):
             await asyncio.gather(self.read_task, return_exceptions=True)
 
 
+class DiskHistoryDialog(ModalScreen):
+    """Preview the latest checks against local samples before choosing to save."""
+    BINDINGS = [Binding('escape', 'dismiss', 'Back')]
+
+    def __init__(self, data):
+        super().__init__()
+        self.data = data
+        self.rows = []
+        self.message = ''
+
+    def compose(self):
+        with Vertical(classes='dialog'):
+            yield Static('Disk history', classes='dialog-title')
+            yield Static('', id='recording-status', classes='hint')
+            yield Static('Reading local history…', id='history-status', classes='hint')
+            yield DataTable(cursor_type='row', zebra_stripes=True)
+            yield Static('', id='history-reason', classes='hint')
+            with ActionBar(classes='buttons'):
+                yield Button('Save readings', id='save-readings', disabled=True)
+                yield Button('Recording', id='disk-recording', disabled=True)
+                yield Button('Back', id='close-history')
+
+    async def on_mount(self):
+        await self.load_history()
+
+    async def on_button_pressed(self, event):
+        event.stop()
+        if event.button.id == 'save-readings':
+            await self.load_history(save=True)
+        elif event.button.id == 'disk-recording':
+            entry = Entry(('Disk recording',), self.recording_detail, self.recording_detail, 'disk_recording')
+            self.app.open_entry(entry, self.data)
+        else:
+            self.dismiss()
+
+    async def load_history(self, save=False):
+        from .disk_recording import view
+
+        button = self.query_one('#save-readings', Button)
+        button.disabled = True
+        result = await asyncio.to_thread(view, self.data['disks'], dict(self.app.disk_checks), save=save)
+        self.recording_detail = result['recording_detail']
+        self.query_one('#recording-status', Static).update(literal(result['summary']))
+        self.query_one('#disk-recording', Button).disabled = False
+        self.rows = result['rows']
+        self.message = result['message']
+        button.disabled = not result['can_save']
+        self.draw_history()
+        if self.rows:
+            self.query_one(DataTable).focus()
+        else:
+            self.query_one('#disk-recording', Button).focus()
+
+    def on_resize(self):
+        if self.message:
+            self.draw_history()
+
+    def draw_history(self):
+        table = self.query_one(DataTable)
+        selected = table.cursor_row
+        width = int(self.app.size.width * .96)
+        small = self.app.size.height < 14
+        self.query_one('#save-readings', Button).label = 'Save' if width < 52 else 'Save readings'
+        self.query_one(ActionBar).fit_buttons()
+        rising = sum(row['trend'] == 'Worsening' for row in self.rows)
+        title = 'Disk history' + (f' | {rising} worsening' if rising else '')
+        if self.data['disks']['state'] != 'available':
+            title += ' | Partial' if small else ' | Partial inventory'
+        self.query_one('.dialog-title', Static).update(literal(title))
+        self.query_one('#recording-status', Static).styles.max_height = 1 if small else 2
+        status = self.query_one('#history-status', Static)
+        status.styles.max_height = 1 if small and self.rows else 3
+        status.update(literal(self.message))
+        table.clear(columns=True)
+        table.add_column('Disk', width=14)
+        table.add_column('Trend', width=12)
+        if width >= 60:
+            table.add_column('Change or limit', width=width - (72 if width >= 104 else 50 if width >= 78 else 38))
+        if width >= 78:
+            table.add_column('Recorder', width=10)
+        if width >= 104:
+            table.add_column('Last check (UTC)', width=19)
+        for i, row in enumerate(self.rows):
+            cells = [row['name'], row['trend']]
+            if width >= 60:
+                cells.append(row['reason'])
+            if width >= 78:
+                cells.append(row['recording'])
+            if width >= 104:
+                cells.append(row['latest'] or '-')
+            table.add_row(*(literal(cell) for cell in cells), key=str(i))
+        table.move_cursor(row=selected)
+        self.show_reason()
+
+    def show_reason(self):
+        hint = self.query_one('#history-reason', Static)
+        if not self.rows:
+            hint.update('')
+            return
+        hint.styles.max_height = 1 if self.app.size.height < 14 else 3
+        row = self.rows[self.query_one(DataTable).cursor_row]
+        reason = row['reason']
+        if self.app.size.width >= 110 and len(reason) <= int(self.app.size.width * .96) - 72:
+            reason = row['detail']['Next check']
+        if self.app.size.width < 82:
+            reason += ' | Recorder ' + row['recording']
+        hint.update(literal(reason + ' | Enter for readings and gaps.'))
+
+    def on_data_table_row_highlighted(self, event):
+        event.stop()
+        self.show_reason()
+
+    def on_data_table_row_selected(self, event):
+        event.stop()
+        row = self.rows[int(event.row_key.value)]
+        entry = Entry((row['name'] + ' | Disk history',), row['series'], row['detail'], 'disk_trend')
+        self.app.open_entry(entry, self.data)
+
+
 class DiskChecksDialog(ModalScreen):
     """One explicit run against the current inventory. Keep finished reads on stop."""
     BINDINGS = [Binding('escape', 'stop_or_back', 'Stop / Back')]
@@ -1220,6 +1347,7 @@ class DiskChecksDialog(ModalScreen):
             yield DataTable(cursor_type='row', zebra_stripes=True)
             with ActionBar(classes='buttons'):
                 yield Button('Stop', id='stop-disks')
+                yield Button('Disk history', id='disk-history', disabled=True)
 
     def on_mount(self):
         self.app.disk_checks = self.results
@@ -1249,6 +1377,9 @@ class DiskChecksDialog(ModalScreen):
 
     async def on_button_pressed(self, event):
         event.stop()
+        if event.button.id == 'disk-history' and self.entries:
+            self.app.push_screen(DiskHistoryDialog(self.data))
+            return
         await self.action_stop_or_back()
 
     async def on_unmount(self):
@@ -1295,6 +1426,7 @@ class DiskChecksDialog(ModalScreen):
             if entry.original is selected:
                 table.move_cursor(row=index)
         self.query_one('#stop-disks', Button).label = 'Back'
+        self.query_one('#disk-history', Button).disabled = False
         table.focus()
         self.show_reason()
 
@@ -1860,7 +1992,7 @@ class FaultlensApp(App):
 
     def action_evidence(self):
         entry=self.selected()
-        if entry and self.data() is not None and entry.kind not in {'setting', 'check_disks'}:self.show_evidence(entry,self.data())
+        if entry and self.data() is not None and entry.kind not in {'setting', 'check_disks', 'disk_history'}:self.show_evidence(entry,self.data())
 
     def open_network_logs(self,issue=None,*,data=None):
         issue=issue or {};window=issue.get('window')
@@ -1905,10 +2037,10 @@ class FaultlensApp(App):
 
     def open_entry(self,entry,data):
         if entry.context is not None: data=entry.context
-        if entry.kind == 'check_disks':
+        if entry.kind in {'check_disks', 'disk_history'}:
             if (self.page == STORAGE and len(self.screen_stack) == 1 and data is self.snapshots.get(0)
                     and entry.original is data['disks']):
-                self.push_screen(DiskChecksDialog(data))
+                self.push_screen(DiskChecksDialog(data) if entry.kind == 'check_disks' else DiskHistoryDialog(data))
             return
         if entry.kind=='port_accessibility':self.push_screen(PortsDialog());return
         if entry.kind=='firewall_state':self.push_screen(FirewallDialog());return
@@ -1999,7 +2131,7 @@ class FaultlensApp(App):
             'Investigate offers Problems now, A selected period, and Before restart. Boot is an optional filter.',
             'Period queries may cross restarts. Current readings cannot establish past conditions.'],
             'Collection':['Source sections load when opened and reuse their snapshot; r refreshes. Changed options load on the next visit.',
-            'Read-only coverage defaults on. System-only journal scope and dated Atop replay remain explicit. Preferences save per user; diagnostic evidence is never saved.',
+            'Read-only coverage defaults on. System-only journal scope and dated Atop replay remain explicit. Preferences exclude evidence. Disk recordings are opt-in.',
             'Tables retain the latest bounded snapshot for each source section; timestamps and changed options remain visible.'],
             'Confidence':'A reported event is not a confirmed cause. Missing evidence is not an all-clear.'}
         self.push_screen(DetailDialog(Entry(('Keyboard and evidence help',),detail,detail),None))

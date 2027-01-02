@@ -17,6 +17,7 @@ MAX_WHEEL = 16 * 1024 * 1024
 MAX_EXPANDED = 128 * 1024 * 1024
 RECORDER_UNITS = ('faultlens-docker-network.service', 'faultlens-docker-network.timer',
                   'faultlens-docker-network-watch.service', 'faultlens-docker-event-journal.service',
+                  'faultlens-disk-health.service', 'faultlens-disk-health.timer',
                   'faultlens-raid-identity.service', 'faultlens-raid-identity.timer')
 
 

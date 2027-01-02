@@ -282,8 +282,8 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
         argv = ['tui']
     parser = SafeArgumentParser(prog="faultlens", description="Local read-only Linux diagnostics. With no arguments, open the terminal workspace; use explicit commands for scripts.")
     parser.add_argument("--version", action="version", version="Faultlens " + __version__)
-    parser.add_argument("command", nargs="?", choices=("status", "check", "history", "diagnose", "incidents", "network", "security", "tui", "health", "investigate", "service", "ssh", "firewall", "ports", "device-health", "raid-metadata", "raid-progress", "record-raid-identity", "resolver-context", "record-docker-network", "watch-docker-network", "journal-docker-events", "verify-http-trace"), default="status",
-                        help="Use record-docker-network for one IP observation or watch-docker-network to record on Docker events.")
+    parser.add_argument("command", nargs="?", choices=("status", "check", "history", "diagnose", "incidents", "network", "security", "tui", "health", "investigate", "service", "ssh", "firewall", "ports", "device-health", "raid-metadata", "raid-progress", "record-raid-identity", "record-disk-health", "resolver-context", "record-docker-network", "watch-docker-network", "journal-docker-events", "verify-http-trace"), default="status",
+                        help="Use record-disk-health to save verified SMART/NVMe readings. Use record-docker-network for one IP observation or watch-docker-network to record on Docker events.")
     parser.add_argument("--window",choices=("boot","hour","day","period"),help="SSH/firewall log window: boot/hour/day/period; firewall defaults to day, ssh to boot.")
     parser.add_argument('--unit',type=service_unit,help='One literal system .service name to investigate with service; system logs for the current boot or a selected period.')
     parser.add_argument('--resolver-context', metavar='SERVICE_OR_PID',
@@ -350,6 +350,21 @@ def main(argv=None, *, sources=None, runner=None, platform=None, stdout=None, st
         from .docker_network_watch import watch
 
         return watch(stderr, runner=runner, sources=sources)
+    if args.command == 'record-disk-health':
+        if len(argv) != (2 if args.json else 1) or any(value not in {'record-disk-health', '--json'} for value in argv):
+            parser.error('record-disk-health only accepts --json.')
+        if (platform or sys.platform) != 'linux':
+            print('Faultlens supports Linux only.', file=stderr)
+            return 1
+        from .disk_recording import record
+
+        result = record(runner)
+        saved = result['state'] == 'recorded'
+        if args.json:
+            print(json.dumps(result, ensure_ascii=True), file=stdout)
+        else:
+            print(result['reason'], file=stdout if saved else stderr)
+        return 0 if saved else 1
     if args.command == 'record-raid-identity':
         if len(argv) != (2 if args.json else 1) or any(value not in {'record-raid-identity', '--json'} for value in argv):
             parser.error('record-raid-identity only accepts --json.')

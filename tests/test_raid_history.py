@@ -111,7 +111,7 @@ class RaidHistoryTests(unittest.TestCase):
         rows = events(raid1, disabled(21, level='10', _TRANSPORT='syslog'),
                       operation(22, action='requested-resync'), operation(23, action='data-check'),
                       operation(24, action='delaying recovery'), disabled(25, level='10'))
-        self.assertEqual([('md_data', 'nvme0n1p3'), ('md23', 'sdb1')],
+        self.assertEqual([('md_data', 'nvme0n1p3'), ('md23', None), ('md23', 'sdb1')],
                          [(row['array'], row['member']) for row in rows])
 
     def test_coverage_gap_does_not_erase_tail_record_or_imply_healthy_array(self):

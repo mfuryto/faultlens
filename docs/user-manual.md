@@ -106,6 +106,9 @@ inodes, so check for growth in the number of files.
   storage paths and health check.
 - **Check all disks** reads current health on every eligible disk in the
   list. It appears when at least one disk has a verified, supported connection.
+- [Disk history](#disk-history) compares readings for the listed disks and
+  lets you save the latest measurements for a later visit. **Recording**
+  shows the optional daily timer and which disks lack measurements.
 - **Filesystems** lists all retained mounts, including those that could
   not be measured. Open a mount for available space, inode counts and
   **Read device health** on supported disks.
@@ -116,6 +119,59 @@ inodes, so check for growth in the number of files.
 
 **Listed** describes the inventory. It says nothing about disk health.
 On hosts without visible md arrays, **Filesystems** comes first.
+
+#### Investigate a storage failure
+
+Suppose a service can no longer write to `/srv`. Use the same incident period
+throughout the investigation.
+
+1. Open **Storage → Filesystems → /srv**. Check space, inodes and read-only
+   status. A read-only mount may be intentional. For ext4, check the retained
+   error count and first and last recorded error times. These can predate this
+   mount or boot. A missing count means the current device or its counters
+   could not be verified. A zero count cannot prove integrity.
+2. Choose **Investigate → A selected period** around the first failed write.
+   Open **Storage incidents** when present. Start with the device and boot.
+   A read-only remount following a journal failure helps explain failed writes.
+   An ext4 report of an old error count alone cannot date the failure.
+3. Compare the preceding two minutes. An I/O or medium error naming the same
+   device warrants a disk identity check. For a link reset, controller timeout
+   or DMA fault, compare the device path and other disks sharing that path.
+   A simultaneous host fault may concern a different device. A changed booted
+   kernel is a reason to compare boots, without assigning blame to a driver.
+4. For md, open **RAID history** for a member loss or interrupted check.
+   Compare the WWN and array UUID before using today's **Storage** inventory.
+   A device name such as `sdb` can now belong to another disk.
+
+![Simulated Storage incidents showing a read-only remount after I/O errors and a link reset](previews/storage-incidents-user-manual.svg)
+
+The list shows up to 32 recent events. If an event is missing, check **All
+evidence and coverage**, narrow the period and confirm journal access. The
+collector never remounts or repairs a filesystem.
+
+#### Check backup evidence
+
+Open **Investigate → Backup evidence** for the relevant period. Compare the
+unit and time of **Last reported completion** and **Last failure**. They can
+refer to different jobs. A job that reports success after an rclone failure
+in the same invocation needs review. Inspect the retry and wrapper exit status
+before relying on that run.
+
+![Simulated Backup evidence showing authentication failure and conflicting job completion in one run](previews/backup-evidence-user-manual.svg)
+
+| Report | What to check |
+| --- | --- |
+| Authentication failed | Check the job's authorization and look for a later successful run. Keep credentials out of support reports. |
+| Transfer failure reported | Inspect the affected job, its destination and later retries. |
+| Individual transfer or statistics | A copied file or 100% progress can describe only part of the job. |
+| Comparison reported zero differences | Confirm which files were compared and when a restore was last tested. |
+| Unknown | No supported result establishes completion. Check job logs and retention. |
+
+A backup service can explicitly log `Backup completed successfully` or
+`Backup failed` to the journal. FaultLens also recognizes selected messages
+from local rclone processes. It never runs a backup, opens rclone configuration,
+contacts a destination or tests a restore. Confirm independently that a tested
+restore covers the specific affected mounts. RAID redundancy cannot do that.
 
 #### Check all disks
 
@@ -145,7 +201,109 @@ listed devices. A reported pass cannot rule out a problem on an unseen disk.
 Press **Esc** during a run to stop and see completed results. Remaining
 eligible disks show **Not checked**. Press **Esc** again to return to Storage.
 Reopen **Disks** to compare the readings or retry just one disk. A new run
-replaces previous results. Refreshing System or Storage clears them.
+replaces previous results. Refreshing System or Storage clears unsaved checks.
+Open **Disk history** before either action if you want to keep the readings.
+
+#### Disk history
+
+1. Run **Storage → Check all disks**, then choose **Disk history** in the
+   results. For one disk, use **Disks → Read device health** and return to
+   **Storage → Disk history**.
+2. Select **Save readings** to keep all new, eligible readings for this
+   account. The first check establishes a **Baseline**. Opening the history
+   alone never probes a disk or saves data.
+3. Repeat the check later and open **Disk history** again. Compare the
+   changes before saving. Press **Enter** on a disk for dates in UTC,
+   readings, identity limits and the recommended first check.
+
+![Simulated disk history showing pending sectors rising on sda and NVMe endurance use increasing](previews/disk-history-user-manual.svg)
+
+In this example **sda** went from one to four pending sectors. Check backups
+and RAID redundancy first, then look for I/O errors on the disk and its
+mounts. **nvme0n1** went from 30% to 32% of estimated endurance used. Review
+spare capacity and the device limits. Wear alone does not establish failure.
+
+| Trend | How to read it |
+| --- | --- |
+| Worsening | The latest pair shows more pending, uncorrectable or reallocated sectors, more NVMe media errors or newly set critical warning bits. Check the dates and how many intervals show an increase. |
+| Earlier rise | A previous increase is still relevant. Check whether the latest pair stopped rising or only older data is available. |
+| Wear | NVMe estimated endurance use increased or available spare decreased. One controller can report the same values for several namespaces. |
+| No rise | The compared fields show no further worsening. Existing errors can remain, even with a reported SMART pass. |
+| Uncertain | Check for a skipped read, missing fields, a counter reset, conflicting timestamps or ambiguous disk identity. Missing values never count as zero. |
+| Baseline / No history | Only one reading or no matching evidence is available. Save a check and repeat it later. |
+
+**Saved only** describes past observations. Run another check for current
+health. The view lists disks in the current inventory. A unique recognized
+WWID can follow a disk across renames and reboots. Without one, comparison
+requires the same boot and kernel disk instance. A reused name alone never
+links two readings. Temperature, unsafe shutdowns and error log counts provide
+context. Gaps between checks remain unknown.
+
+The private file `~/.local/state/faultlens/disk-health.json` belongs to the
+account running FaultLens. Use the same account each time. The view covers
+up to 90 days and 4,096 readings across disks. Saving removes older samples
+and never duplicates an unchanged check. To clear the history, disable the
+timer if active, wait for any running check to finish, close FaultLens and
+remove only that file. This history is separate from the
+journal evidence in **Investigate**.
+
+#### Daily disk recording
+
+The Debian package includes a **disabled** systemd user timer. Use the same
+account for recording and Storage. First try a single capture to check that
+this account can read the disks with `smartctl` (from `smartmontools`).
+
+```sh
+faultlens record-disk-health
+```
+
+Check the counts. If no readings were saved, open **Storage → Check all
+disks** to check disk access, identity and power state. Running the command
+as another account, including via `sudo`, creates a separate history.
+To opt in to daily recording, run
+
+```sh
+systemctl --user enable --now faultlens-disk-health.timer
+```
+
+The timer schedules a check at local midnight. It needs a running systemd
+user manager. If that manager stops between logins, one catch-up check can
+run when the timer returns. It cannot reconstruct measurements from downtime.
+Enabling the timer does not guarantee an immediate sample.
+
+Open **Storage → Disk history → Recording**. The first line in Disk history
+shows the timer state, gaps and latest recorder reading across eligible disks.
+The **Recorder** column describes coverage for each disk. **Last check** can
+be newer because it also includes manual checks.
+
+![Simulated active daily timer with three of five eligible disks recorded and a gap on sda](previews/disk-recording-user-manual.svg)
+
+Here systemd reports **Succeeded** because three disks produced measurements.
+**sdb** was skipped due to its power state and **sdc** had no usable new
+measurement. **sda** has a **Past gap**. Return with **Esc** and press
+**Enter** on that disk for its latest five gap intervals in UTC.
+
+- **Recent** means a recorder reading is at most 30 hours old with no
+  detected gap since the first retained reading. **Stale** means the latest
+  recorder reading is older than 30 hours.
+- **Past gap** means more than 30 hours between two readings for this disk.
+  **Missed** means the latest attempt did not add a sample while a recent
+  reading still exists. Check **Recording** for the outcome.
+- **No samples** means no matching recorder data. **Excluded** means the
+  disk lacks a supported, unambiguous identity. An **Unavailable** timer
+  means FaultLens could not establish its state.
+
+The 30-hour threshold allows for scheduling delays. Gaps describe missing
+observations and cannot identify why a check was missed. **Recorded** marks
+a trend based on recent saved readings without a live check. Direct runs of
+`faultlens record-disk-health` count as recorder observations. **Save readings**
+in the TUI contributes to trends and leaves the recorder gap counts unchanged.
+
+To stop future checks and keep existing history, run
+
+```sh
+systemctl --user disable --now faultlens-disk-health.timer
+```
 
 #### Check a disk
 
@@ -195,6 +353,17 @@ condition, affected members and filesystems, remaining redundancy, and
 the first check suggested by the evidence. On narrow terminals, **Metadata**,
 **Progress** and **History** are the short labels for **Read RAID metadata**,
 **Watch progress** and **Investigate RAID events**.
+
+**Consistency** is separate from membership. An active array with all
+slots occupied can still report mismatches. The [Linux md counter](https://docs.kernel.org/admin-guide/md.html)
+counts sectors that were or would be rewritten, sometimes in larger groups.
+It cannot identify which copy is correct. Zero alone cannot prove a full
+check ran. During a check or repair, refresh after it ends.
+
+Open **Investigate → RAID history** to look for a start, completion or
+interruption in the selected boot and period. A completion message does
+not contain the mismatch count. Verify backups and the identities of the
+members before any intervention. FaultLens never initiates a check or repair.
 
 **Affected filesystems** shows mount points and their current block paths.
 For example, a filesystem can sit on an LVM volume above a decrypted
@@ -251,6 +420,47 @@ A matching member WWN corroborates the disk link, and a different array
 name with the same WWN is shown as a related disk for you to inspect.
 Scope and journal evidence remain visible in the original event when you
 close the current view.
+
+#### Did the disk get worse before it dropped out?
+
+Open **Investigate → RAID history** and highlight **Member disabled**.
+**Before member loss** summarizes the saved SMART or NVMe measurements.
+Press **Enter** for the disk match, dated readings, confidence and first
+check. The following example uses simulated data.
+
+![A member of md23 was disabled after its pending sector count rose from one to four](previews/raid-disk-trend-user-manual.svg)
+
+The pending sector count rose from one to four. A matching WWN ties the
+readings to the disk behind `sdb1`. Check backups and remaining redundancy
+first. Then compare the times with the **Block I/O reports** and any
+controller errors. The change preceded the reported loss. Its cause is
+still open.
+
+| What you see | How to interpret it |
+| --- | --- |
+| Worsening | The last pair shows more sector or media errors, or a new NVMe critical warning bit. |
+| Earlier rise | An increase occurred earlier. A later pair did not confirm further growth, or the last reading was already old. |
+| Wear | Endurance use rose or spare capacity fell. Wear alone cannot explain a member loss. |
+| No rise | Comparable fields showed no increase. An existing error or a failure between checks remains possible. |
+| Uncertain | Review the disk match, gaps, missing fields, possible counter resets and controller scope. A single reading cannot establish a change. |
+
+FaultLens compares **saved** checks in the seven days before the journal
+reported the disable. This can include earlier boots and time before your
+selected journal period. It excludes checks at or after the disable. A
+linked rebuild uses that same cutoff. A resync or a rebuild with competing
+members has no assigned disk trend.
+
+A journal WWN can support a match after a rename. A nearby saved RAID
+binding by itself gives a possible match. A disk name alone is insufficient.
+Older archives may lack the identity needed to link a reading. More than
+30 hours between samples or before the disable reduces confidence.
+NVMe readings may cover multiple namespaces. Check **Measurement limits**
+before drawing conclusions.
+
+Use [Disk history](#disk-history) to save readings or enable
+[daily disk recording](#daily-disk-recording). Record RAID identities
+under the same account when the journal lacks a WWN. Enabling either
+recorder now cannot recover missing past observations.
 
 **Historical SMART/NVMe** shows smartd warnings and supported kernel NVMe
 errors around a member disable. A member or parent disk name in the same

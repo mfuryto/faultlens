@@ -78,7 +78,7 @@ resource constraints; kernel-uninterruptible I/O remains an operating-system lim
 | System | Prioritized resource/service readings, current process CPU/RSS, storage warnings and reported logged-in users |
 | Health | Operational readings and observed failed services, separate from journal/recording readiness and tool/default details |
 | Network | Concrete investigation cards, repeated counter intervals, addresses/link flags, separate IPv4/IPv6 routes and permitted socket owner/service context; all retained sources remain inspectable |
-| Storage | Current RAID issues, rebuilds and mount capacity warnings, with **Disks**, **Linux RAID arrays** and **Filesystems** lists |
+| Storage | Current RAID issues, rebuilds and mount capacity warnings, with disk checks, **Disk history**, **Linux RAID arrays** and **Filesystems** |
 | Signals | Review observations and source gaps from the selected inquiry; reuses Investigate data and never runs a separate Network scan |
 | History | Named retained event examples with original messages and period actions, alongside explicit optional boot-source investigation |
 | Investigate | Problems now, a selected period or before-restart context; investigation answer, actual message excerpts, timestamps and follow-up; all grouped reports and sources remain accessible |
@@ -114,6 +114,20 @@ disks in sequence. **Esc** stops the run and keeps completed readings. The
 result list puts warnings and counters needing review first, then unresolved
 disks and reported passes. **Enter** opens the selected disk for details.
 
+Open [Disk history](user-manual.md#disk-history) from Storage or the completed
+check. **Save readings** keeps eligible measurements from the current disk
+list locally. Save before another batch or refresh. **Enter** shows the
+selected disk's dated values, the limits of its identity match and what to
+check first. **Original** opens all retained points for that disk. Earlier
+errors, new increases and NVMe wear are shown separately from the SMART verdict.
+
+**Recording** shows the user timer, last systemd result and per-disk
+outcomes. **Enter** on a disk shows gaps longer than 30 hours in its daily
+recorder series. A successful run can still miss individual disks. Timer
+status is available even when the current inventory is empty. See
+[daily disk recording](user-manual.md#daily-disk-recording) for setup,
+coverage labels and how to stop the timer.
+
 Writable mount space or inode pressure also appears in System. A full
 read-only image is informational. These current measurements cannot explain
 past pressure. [Source bounds and semantics](architecture/system-process-storage.md)
@@ -134,6 +148,20 @@ the current ATA SMART or NVMe health information for its disk. FaultLens
 rechecks the mount and the disk identity. The result shows device-reported
 warnings, reported measurements and why a read was skipped or unavailable.
 Device mapper, RAID and USB bridges require separate device context.
+
+In **Investigate → RAID history**, highlight a member loss for a summary of
+[earlier SMART and NVMe measurements](user-manual.md#did-the-disk-get-worse-before-it-dropped-out).
+**Enter** shows dated changes, confidence and limits. An associated rebuild
+uses the earlier disable time. **Current disk health** remains a separate
+explicit read. **Data coverage** explains the measurement window.
+
+An active array can appear under **Review** when md reports mismatched
+sectors. **Consistency** and **Remaining redundancy** answer separate
+questions. An ext4 error count also appears independently of capacity.
+Open [Storage incidents](user-manual.md#investigate-a-storage-failure)
+in Investigate to compare the timing of kernel reports. Open
+[Backup evidence](user-manual.md#check-backup-evidence) to check the job,
+its most recent documented outcome and what remains unverified.
 
 ### Network
 
