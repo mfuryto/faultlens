@@ -38,6 +38,21 @@ def literal(value):
     return Text(json.dumps(str(value),ensure_ascii=True)[1:-1],style=styles.get(str(value),''))
 
 
+class WorkspaceFooter(Footer):
+    """Keep the mounted shortcuts when focus changes without changing their actions."""
+
+    _shown = None
+
+    async def recompose(self):
+        if not self.is_attached or self.screen is not self.app.screen:
+            return
+        shown = tuple((binding, enabled, tooltip)
+                      for _, binding, enabled, tooltip in self.screen.active_bindings.values() if binding.show)
+        if shown != self._shown:
+            self._shown = shown
+            await super().recompose()
+
+
 class WorkspaceTabs(TabbedContent):
     """Keep explicit tab selection ahead of stale focus and activation messages."""
     def on_tabs_tab_activated(self,event):
@@ -1673,7 +1688,7 @@ class FaultlensApp(App):
             for page,title in TABS.items():
                 with TabPane(title,id='page-'+str(page)):
                     if page==0: yield from self.section_widgets(page)
-        yield Footer()
+        yield WorkspaceFooter()
 
     def section_widgets(self,page):
         yield Static('',id='summary-'+str(page),classes='summary',markup=False)

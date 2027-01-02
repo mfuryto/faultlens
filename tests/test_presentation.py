@@ -16,6 +16,15 @@ from tests.test_network_analysis import NetworkSources
 
 
 class PresentationTests(unittest.TestCase):
+    def test_short_and_wrapped_lines_preserve_escaping_and_spacing(self):
+        import textwrap
+        from faultlens.presentation import escaped, line
+        for text in ('', '  ', 'a  b ', 'a  b', 'x' * 94, 'y' * 95, 'a\tb\nc', 'name → test'):
+            output = io.StringIO()
+            line(output, text, '  ')
+            expected = textwrap.wrap(escaped(text), width=96, initial_indent='  ', subsequent_indent='    ')
+            self.assertEqual(expected or ['  '], output.getvalue().splitlines())
+
     def test_follow_up_commands_are_fixed_and_do_not_mutate_source_evidence(self):
         from faultlens.incidents import diagnose
         data=diagnose(JournalRunner([record('Kernel panic - not syncing: invented')]))

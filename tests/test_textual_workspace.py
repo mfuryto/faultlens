@@ -29,6 +29,22 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(3):
             while not condition(): await pilot.pause(0.01)
 
+    async def test_footer_keeps_shortcuts_across_unchanged_focus_and_modal_return(self):
+        from faultlens.textual_app import WorkspaceFooter
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            footer = app.query_one(WorkspaceFooter)
+            keys = tuple(footer.children)
+            self.assertIn('f6', [key.key for key in keys])
+            await footer.recompose()
+            self.assertEqual(keys, tuple(footer.children))
+            await pilot.press('?', 'escape')
+            await pilot.pause()
+            self.assertEqual(1, len(app.screen_stack))
+            self.assertIn('f6', [key.key for key in footer.children])
+            self.assertIn('q', [key.key for key in footer.children])
+
     def app(self):
         async def service_collector(unit):return service_report(unit)
         app=FaultlensApp(initial_collect=False,service_collector=service_collector); app.snapshots[0]=status_report(); return app

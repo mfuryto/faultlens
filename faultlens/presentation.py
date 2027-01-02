@@ -460,7 +460,12 @@ def timeline_label(position):
 
 
 def line(out,text,indent=''):
-    for value in textwrap.wrap(escaped(text),width=96,initial_indent=indent,subsequent_indent=' '*len(indent)+'  ') or [indent]:
+    value = escaped(text)
+    # JSON escaping already removed control characters. Short lines need no wrapping.
+    if len(indent) + len(value) <= 96 and not value.endswith(' '):
+        print(indent + value, file=out)
+        return
+    for value in textwrap.wrap(value,width=96,initial_indent=indent,subsequent_indent=' '*len(indent)+'  ') or [indent]:
         print(value,file=out)
 
 

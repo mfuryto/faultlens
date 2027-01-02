@@ -35,7 +35,10 @@ class Finding:
 
     def to_dict(self):
         """Copy the flat finding schema and nested JSON evidence without re-walking dataclasses."""
-        return deepcopy(vars(self))
+        # String fields and tuples of strings are immutable. Only the JSON
+        # containers can be modified by a consumer of the serialized result.
+        return {**vars(self), 'evidence': deepcopy(self.evidence), 'thresholds': deepcopy(self.thresholds),
+                'reported_measurements': self.reported_measurements.copy()}
 
 
 # Patterns describe kernel messages, not arbitrary mentions in application output.
