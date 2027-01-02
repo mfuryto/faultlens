@@ -113,8 +113,11 @@ def worker(command: str) -> dict:
             async with app.run_test(size=(100,30)) as pilot:
                 await pilot.pause(0.01)
                 app.select_page(page)
-                await pilot.pause(0.01)
-                if app.page!=page: raise RuntimeError('Workspace section did not activate')
+                # Tabs mount their tables asynchronously. Include that time in
+                # the same measured run, even when mounting takes another frame.
+                async with asyncio.timeout(2):
+                    while app.page != page or page not in app.entries:
+                        await pilot.pause(0.01)
                 if command=='tui-status':
                     from textual.widgets import DataTable
                     app.query_one('#grid-0',DataTable).move_cursor(row=next(i for i,row in enumerate(app.entries[0]) if row.kind=='processes'))

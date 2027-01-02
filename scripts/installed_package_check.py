@@ -139,7 +139,18 @@ raise SystemExit(driver.main())
 """)
         options=['--iterations','2'] if driver=='benchmark' else []
         result=capture([sys.executable,'-I','-B',str(wrapper),*options,'--json'],timeout=timeout,limit=4194304)
-        if result.state!='completed' or result.returncode!=0: raise ValueError('Installed resource gate failed: '+driver+' '+result.state)
+        if result.state != 'completed':
+            raise ValueError(f'Installed resource gate failed: {driver} {result.state}')
+        if result.returncode != 0:
+            # Only the fixture tree contains the bounded diagnostic formatter.
+            # Never forward raw subprocess output to the package job log.
+            sys.path.append('/source')
+            try:
+                from tests.resource_diagnostics import failure_lines
+                summary = ' | '.join(failure_lines(result)[:4]) or 'No valid measurements'
+            finally:
+                sys.path.pop()
+            raise ValueError(f'Installed resource gate failed: {driver} exit {result.returncode} | {summary}')
         data=json.loads(result.stdout)
         if driver=='benchmark':
             if len(data['commands'])!=34 or not all(row['within_regression_budget'] for row in data['commands'].values()):
