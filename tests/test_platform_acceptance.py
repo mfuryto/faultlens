@@ -17,7 +17,8 @@ def reply(argv,**limits):
     data={'schema_version':1,'command':command,'state':'unavailable' if command in {'history','diagnose','investigate'} else 'available'}
     if command in {'status','health'}:data['observations']=[{'key':'memory.used','value':40}]
     if command in {'status','health'}:
-        data.update(processes={'state':'unavailable','rows':[]},filesystems={'state':'unavailable','rows':[]})
+        data.update(processes={'state':'unavailable','rows':[]},filesystems={'state':'unavailable','rows':[]},
+                    disks={'state':'unavailable','rows':[]})
     if command=='status':data['login_sessions']={'state':'unavailable','rows':[]}
     if command=='health':data['failed_services']={'state':'unavailable','rows':[]}
     if command=='service':data.update(unit='systemd-journald.service',status={'state':'unavailable'},journal={'state':'unavailable'},journal_records=[],assessment={'code':'unavailable'},invocation_summary={})
@@ -38,6 +39,19 @@ def native(**options):
 
 
 class PlatformAcceptanceTests(unittest.TestCase):
+    def test_ubuntu_2604_requires_matching_release_and_python_314(self):
+        def qualify(release, python):
+            return check.native('ubuntu-26.04', execute=reply, architecture='x86_64',
+                                os_info=lambda: {'ID':'ubuntu','VERSION_ID':release},
+                                python=python, ui_version=lambda:'8.2.8', frontend=True)
+
+        result = qualify('26.04', (3,14,4))
+        self.assertEqual('ubuntu-26.04', result['target'])
+        self.assertEqual(10, len(result['checks']))
+        for release, version in [('24.04', (3,14,4)), ('26.04', (3,12,0))]:
+            with self.subTest(release=release, version=version), self.assertRaises(ValueError):
+                qualify(release, version)
+
     def test_absent_optional_sources_are_successful_contracts_not_host_health(self):
         data=native()
         self.assertEqual(10,len(data['checks']))
@@ -62,7 +76,7 @@ class PlatformAcceptanceTests(unittest.TestCase):
             with self.subTest(result=result),self.assertRaises(ValueError):native(execute=lambda *a,**k:result)
 
     def test_missing_source_contracts_do_not_pass_as_generic_success(self):
-        for command,field in (('ports','external_verification'),('ports','ports'),('ports','translations'),('ports','external_access'),('status','processes'),('status','filesystems'),('health','processes'),('health','filesystems'),('status','login_sessions'),('health','failed_services'),('network','sockets'),('network','network_context'),('network','network_review'),('network','network_samples'),('diagnose','state'),('investigate','state'),('service','journal'),('service','assessment'),('service','invocation_summary')):
+        for command,field in (('ports','external_verification'),('ports','ports'),('ports','translations'),('ports','external_access'),('status','processes'),('status','filesystems'),('status','disks'),('health','disks'),('health','processes'),('health','filesystems'),('status','login_sessions'),('health','failed_services'),('network','sockets'),('network','network_context'),('network','network_review'),('network','network_samples'),('diagnose','state'),('investigate','state'),('service','journal'),('service','assessment'),('service','invocation_summary')):
             def execute(argv,**limits):
                 result=reply(argv,**limits)
                 if argv[4]==command and '--json' in argv:

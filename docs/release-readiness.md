@@ -1,3 +1,17 @@
+# FaultLens 1.6.0 release scope
+
+The [locked plan](next-development-plan.md) covers Storage, Linux md,
+retained disk health, ext4 incidents and journal backup evidence. These
+features use simulated failure scenarios. No live RAID failure, repair or
+backup restore is part of qualification. The two built-in eBPF checks
+still require a capable host and explicit opt-in.
+
+Release gates include the [locked dependency audit](security/dependency-audit-1.6.0.json),
+repository policy, terminal tests, Debian 12 and Ubuntu 24.04/26.04
+package jobs, local RC package verification, protected merge and a
+reproducible release bundle from main. The optional disk and RAID user
+timers remain disabled on installation.
+
 # FaultLens 1.3.0 release scope
 
 Investigate prioritizes the answer, first check and relevant findings.

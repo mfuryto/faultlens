@@ -1,6 +1,6 @@
 """Mount namespace inventory and conservative descriptor-bound local capacity probes."""
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import stat
 
@@ -116,8 +116,67 @@ def collect_rows(table,measure=probe):
                 'Capacity and inode counters are not filesystem integrity, hardware health, throughput or historical-pressure evidence.']}
 
 
-def collect():
+def mount_table():
     descriptor=os.open('/proc/self',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC)
-    try:table=mounts(read_at(descriptor,'mountinfo',1048576))
+    try:return mounts(read_at(descriptor,'mountinfo',1048576))
     finally:os.close(descriptor)
-    return collect_rows(table)
+
+
+def ext4_counters(device, sys_root=Path('/sys')):
+    """Read retained superblock counts only for the same visible block device."""
+    from .raid_status import attribute, directory
+    from .processes import natural
+
+    if not re.fullmatch(r'[0-9]{1,10}:[0-9]{1,10}', device):
+        return None
+    link = sys_root / 'dev/block' / device
+    try:
+        path = link.resolve(strict=True)
+        if not path.is_relative_to(sys_root / 'devices'):
+            return None
+        stats = sys_root / 'fs/ext4' / path.name
+        with directory(path) as block, directory(stats) as descriptor:
+            if read_at(block, 'dev', 64).strip() != device:
+                return None
+            count = attribute(descriptor, 'errors_count', natural)
+            if count is None:
+                return None
+            times = [None, None]
+            if count:
+                times = [attribute(descriptor, name + '_error_time', natural) or None for name in ('first', 'last')]
+            if all(times) and times[0] > times[1]:
+                times = [None, None]
+            if (count != attribute(descriptor, 'errors_count', natural)
+                    or not os.path.samestat(link.stat(), os.fstat(block))
+                    or not os.path.samestat(stats.stat(), os.fstat(descriptor))
+                    or read_at(block, 'dev', 64).strip() != device):
+                return None
+            return {'errors_count': count, 'first_error_time': times[0], 'last_error_time': times[1]}
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def collect():
+    from .raid_status import collect as collect_raid
+
+    table = mount_table()
+    report = collect_rows(table)
+    sampled = [row for row in report['rows'] if row['state'] == 'available' and row['filesystem_type'] == 'ext4']
+    for row in sampled:
+        row['ext4'] = ext4_counters(row['device'])
+    raid = collect_raid(table)
+    if sampled or any('filesystem_impact' in array for array in raid['arrays']):
+        from .raid_filesystems import recheck_mounts
+
+        try:
+            current = mount_table()
+        except (OSError, ValueError):
+            current = None
+        for row in sampled:
+            previous = [m for m in table if m['target'] == row['target']]
+            matches = [m for m in current or () if m['target'] == row['target']]
+            if len(matches) != 1 or matches != previous or row['mount_id'] != matches[0]['mount_id']:
+                row['ext4'] = None
+        recheck_mounts(raid, table, current)
+    report['raid'] = raid
+    return report

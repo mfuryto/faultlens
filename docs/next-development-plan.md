@@ -1,5 +1,34 @@
 # Root cause analysis and development plan
 
+## FaultLens 1.6.0 · locked release plan
+
+Scope approved for the Storage and RAID release. Complete these phases in
+order. New feature requests go to the backlog after 1.6.0.
+
+1. **RAID consistency.** Report mismatches, active or interrupted checks,
+   missing slots and the limits of previous-check evidence. Keep membership,
+   redundancy and data consistency separate.
+2. **Filesystem health.** Cover ext4 errors, journal failures, corruption
+   signals and read-only remounts. Distinguish retained reports from the
+   current mount state.
+3. **Cause assessment.** Compare media, storage link or controller faults
+   and possible kernel or driver involvement. Explain identity, timing and
+   missing evidence.
+4. **Backup and operator action.** Show documented backup outcomes including
+   rclone. Distinguish transfer success from verification. Provide read-only
+   next checks for affected storage.
+5. **Finish and qualify.** Review the terminal workflow, documentation and
+   simulated regressions. Check the dependency lock, security baseline,
+   Debian 12 and Ubuntu 24.04/26.04 packages. Build a 1.6.0-rc1 test package,
+   fix confirmed defects only, then publish 1.6.0 from verified main.
+
+Stop after publication and branch synchronization. Hardware RAID, additional
+filesystem families, external notifications, automated repairs and additional
+vendor-specific attributes are outside this release. The wider roadmap below
+describes later development and historical reviews.
+
+## Historical review · 1.2.2
+
 This review covers published FaultLens 1.2.2, GitHub main `3d0235bf4c0e91316332c7f4f23a8b4f8ecc7588`, reviewed 2026-12-09. This is a proposal for owner approval. [Changelog](../CHANGELOG.md) · [Release qualification](release-readiness.md) · [Delivery history](delivery-plan.md) · [GitHub releases](https://github.com/mfuryto/faultlens/releases/tag/v1.2.2)
 
 The current product explains individual observations and exposes their original evidence. It generally leaves the underlying cause Unknown. It can establish that an OOM kill, failed start job or kernel panic was reported, but it cannot normally explain whether those events belong to one incident, which component failed first, or what evidence would distinguish plausible causes. The immediate work is to repair historical scope and evidence ordering, then build correlation over the existing data before adding readers.
@@ -38,7 +67,7 @@ further features are separate decisions.
   passed on Debian 12 and Ubuntu 24.04. Non-root CLI and TUI checks, resource
   budgets, and preservation of user preferences and files also passed.
 
-## After 1.5.0
+## Historical follow-up after 1.5.0
 
 1. Validate one real investigation on the operator's server. Check whether the
    observed fault, confidence, and first action are clear at normal terminal
@@ -51,13 +80,24 @@ further features are separate decisions.
    the verification results. Further sources and correlations require a separate
    decision tied to a concrete incident that FaultLens cannot explain.
 
-## Future work · RAID and storage health
+## Storage roadmap and scope beyond 1.6.0
 
-**Status** — Added to the backlog. Scheduling and implementation are deferred.
-Extend the existing FaultLens CLI, JSON output, terminal workspace and
-historical incident analysis. Start by reviewing the current disk-health reader,
-filesystem capacity checks, storage and blocked-task correlation, and kernel
-change evidence so the new work reuses those paths.
+**1.6.0 scope.** The [Storage tab](user-manual.md#check-storage-and-raid)
+next to Network shows whole disks, Linux md arrays, redundancy, rebuilds
+and capacity warnings. The disk list follows mounted filesystem paths and
+supports explicit SMART and NVMe checks on one or all verified native devices.
+[Check all disks](user-manual.md#check-all-disks) prioritizes warnings and
+measurements needing review and separates unresolved reads from reported
+passes. [Disk history](user-manual.md#disk-history) compares explicitly saved
+SMART and NVMe measurements, distinguishes rising error counts from wear
+and shows identity and sampling limits. The optional [daily disk recorder](user-manual.md#daily-disk-recording)
+adds per-disk coverage, last-run status and dated gaps. Storage links arrays to current
+mounts and possible service use.
+Investigate [compares saved disk measurements before a member loss](user-manual.md#did-the-disk-get-worse-before-it-dropped-out)
+and keeps current disk health separate. The broader work below
+includes further disk, filesystem and backup checks. The locked plan at
+the top defines the release boundary. Detailed vendor attributes, UPS events,
+cron script inspection and guided repair actions remain outside 1.6.0.
 
 1. **Storage inventory.** Discover HDDs, SSDs and NVMe drives, SATA, SAS, NVMe
    and USB connections, controllers and drivers. Map partitions, filesystems,

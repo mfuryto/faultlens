@@ -72,6 +72,10 @@ class SyntheticRunner:
         import json
         from tests.system_resource_fixtures import process_report,storage_report
         self.calls.append(('resource',kind))
+        if kind == 'disks':
+            from faultlens.disk_inventory import LIMITS
+            return Result('completed', json.dumps({'command': 'disks', 'schema_version': 1, 'state': 'available',
+                          'rows': [], 'coverage': {'issues': []}, 'limitations': LIMITS}), 0)
         return Result('completed',json.dumps(process_report(getattr(self,'maximum_system_resources',False)) if kind=='processes' else storage_report(getattr(self,'maximum_system_resources',False))),0)
 
     def available(self, name):

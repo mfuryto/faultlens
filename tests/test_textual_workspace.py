@@ -29,6 +29,22 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(3):
             while not condition(): await pilot.pause(0.01)
 
+    async def test_footer_keeps_shortcuts_across_unchanged_focus_and_modal_return(self):
+        from faultlens.textual_app import WorkspaceFooter
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            footer = app.query_one(WorkspaceFooter)
+            keys = tuple(footer.children)
+            self.assertIn('f6', [key.key for key in keys])
+            await footer.recompose()
+            self.assertEqual(keys, tuple(footer.children))
+            await pilot.press('?', 'escape')
+            await pilot.pause()
+            self.assertEqual(1, len(app.screen_stack))
+            self.assertIn('f6', [key.key for key in footer.children])
+            self.assertIn('q', [key.key for key in footer.children])
+
     def app(self):
         async def service_collector(unit):return service_report(unit)
         app=FaultlensApp(initial_collect=False,service_collector=service_collector); app.snapshots[0]=status_report(); return app
@@ -545,7 +561,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(selected,app.screen.value)
             await pilot.press('escape','escape','right'); self.assertEqual(1,app.page)
             await pilot.press('left'); self.assertEqual(0,app.page)
-            for _ in range(8): await pilot.press('right')
+            for _ in range(9): await pilot.press('right')
             self.assertEqual(0,app.page)
 
     async def test_keyboard_works_at_compact_ssh_sizes_and_after_resize(self):
@@ -798,6 +814,23 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press('r')
             await self.wait_until(pilot,lambda: calls==[0,1,0] and app.job is None)
             self.assertEqual([0,1,0],calls); self.assertIsNone(app.job)
+
+    async def test_quit_and_interrupt_before_collector_starts_keep_exit_status(self):
+        async def unexpected_read(page, settings):
+            self.fail('The collector should have been cancelled before starting')
+        for interrupt, expected in ((True, 130), (False, 0)):
+            with self.subTest(interrupt=interrupt):
+                app = FaultlensApp(initial_collect=False, collector=unexpected_read)
+                async with app.run_test() as pilot:
+                    await pilot.pause()
+                    app.action_refresh()
+                    if interrupt:
+                        await app.action_interrupt()
+                    else:
+                        await app.action_quit()
+                    self.assertIsNone(app.job)
+                    self.assertEqual('cancelled', app.collection_states[0])
+                self.assertEqual(expected, app.return_value)
 
     async def test_cancel_stops_loading_without_starting_the_waiting_tab(self):
         calls=[]; started=asyncio.Event()

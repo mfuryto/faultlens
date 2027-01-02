@@ -61,7 +61,7 @@ Within an input dialog, arrow keys edit the input instead of switching sections.
 Enter applies validated session options; Esc cancels. Boolean collection options
 toggle through their table row. Changes affect later collection only.
 
-System status loads on startup. Each source section loads when first opened,
+System status loads on startup. Storage reuses that snapshot. Other sources load when first opened,
 then reuses its snapshot on later visits. Changed collection options are applied
 when the source section is reopened; r always requests a fresh read. Evidence and
 Settings do not collect. Only one read runs at once; switching during a read loads
@@ -75,9 +75,10 @@ resource constraints; kernel-uninterruptible I/O remains an operating-system lim
 
 | Section | Main table / action |
 | --- | --- |
-| System | Prioritized resource/service readings, current process CPU/RSS, mount space/inodes, reported logged-in users and grouped access to all retained rows |
+| System | Prioritized resource/service readings, current process CPU/RSS, storage warnings and reported logged-in users |
 | Health | Operational readings and observed failed services, separate from journal/recording readiness and tool/default details |
 | Network | Concrete investigation cards, repeated counter intervals, addresses/link flags, separate IPv4/IPv6 routes and permitted socket owner/service context; all retained sources remain inspectable |
+| Storage | Current RAID issues, rebuilds and mount capacity warnings, with disk checks, **Disk history**, **Linux RAID arrays** and **Filesystems** |
 | Signals | Review observations and source gaps from the selected inquiry; reuses Investigate data and never runs a separate Network scan |
 | History | Named retained event examples with original messages and period actions, alongside explicit optional boot-source investigation |
 | Investigate | Problems now, a selected period or before-restart context; investigation answer, actual message excerpts, timestamps and follow-up; all grouped reports and sources remain accessible |
@@ -87,17 +88,82 @@ resource constraints; kernel-uninterruptible I/O remains an operating-system lim
 Open **Processes** for ranked PID/name/CPU/RSS rows, then a process for its sampling
 interval, memory explanation and original cgroup data. **Reported service** opens
 the shared service investigation when a validated system-service association exists.
-Open **Filesystems** for every retained mount, including unprobed or unavailable
-rows. Separate writable mount space or inode pressure appears directly in System;
-a full read-only image is informational. These current measurements cannot explain
+
+### Storage
+
+Choose **Storage** between **Network** and **Signals**. **System** and
+**Storage** share the same collection time. Press **r** in either tab to
+refresh both. **v** pins the selected evidence and **Return to source**
+takes you back to Storage.
+
+Open a highlighted array or mount directly, or choose **Disks**, **Linux RAID arrays**
+or **Filesystems** for the full lists. If no md array is visible, Filesystems
+comes first. **Listed**, **Partial** and **Gap** describe coverage. An
+empty readable RAID list shows **None visible**. Press **s** inside a list
+to see its limits. [Walk through the example](user-manual.md#check-storage-and-raid).
+
+**Disks** includes whole disks whether or not they belong to an array.
+The table separates the supported health reader from its latest result.
+Open a disk for identity, size, model and mount paths. **(?)** marks an
+uncertain path. Use **Read device health** to check that disk explicitly.
+The list retains the result for the current snapshot. Refreshing clears it.
+[Disk walkthrough and result labels](user-manual.md#check-a-disk)
+
+Choose [Check all disks](user-manual.md#check-all-disks) to read all eligible
+disks in sequence. **Esc** stops the run and keeps completed readings. The
+result list puts warnings and counters needing review first, then unresolved
+disks and reported passes. **Enter** opens the selected disk for details.
+
+Open [Disk history](user-manual.md#disk-history) from Storage or the completed
+check. **Save readings** keeps eligible measurements from the current disk
+list locally. Save before another batch or refresh. **Enter** shows the
+selected disk's dated values, the limits of its identity match and what to
+check first. **Original** opens all retained points for that disk. Earlier
+errors, new increases and NVMe wear are shown separately from the SMART verdict.
+
+**Recording** shows the user timer, last systemd result and per-disk
+outcomes. **Enter** on a disk shows gaps longer than 30 hours in its daily
+recorder series. A successful run can still miss individual disks. Timer
+status is available even when the current inventory is empty. See
+[daily disk recording](user-manual.md#daily-disk-recording) for setup,
+coverage labels and how to stop the timer.
+
+Writable mount space or inode pressure also appears in System. A full
+read-only image is informational. These current measurements cannot explain
 past pressure. [Source bounds and semantics](architecture/system-process-storage.md)
 remain explicit in each source's details.
+
+Open a RAID array for **Affected filesystems**. The path next to a mount
+shows how its current block device reaches the array, including LVM and
+dm-crypt layers. An uncertain path or incomplete scan leaves some
+filesystem impact unresolved.
+
+The same array shows **Potentially affected services** when sampled
+processes have open files or directories on its filesystems. **Services**
+opens the matching systemd units. Evidence coverage explains uncertain
+links and limits of the process and descriptor sample.
 
 For a supported mounted filesystem, select **Read device health** to read
 the current ATA SMART or NVMe health information for its disk. FaultLens
 rechecks the mount and the disk identity. The result shows device-reported
 warnings, reported measurements and why a read was skipped or unavailable.
 Device mapper, RAID and USB bridges require separate device context.
+
+In **Investigate → RAID history**, highlight a member loss for a summary of
+[earlier SMART and NVMe measurements](user-manual.md#did-the-disk-get-worse-before-it-dropped-out).
+**Enter** shows dated changes, confidence and limits. An associated rebuild
+uses the earlier disable time. **Current disk health** remains a separate
+explicit read. **Data coverage** explains the measurement window.
+
+An active array can appear under **Review** when md reports mismatched
+sectors. **Consistency** and **Remaining redundancy** answer separate
+questions. An ext4 error count also appears independently of capacity.
+Open [Storage incidents](user-manual.md#investigate-a-storage-failure)
+in Investigate to compare the timing of kernel reports. Open
+[Backup evidence](user-manual.md#check-backup-evidence) to check the job,
+its most recent documented outcome and what remains unverified.
+
+### Network
 
 In **Network**, open **Network investigation** for concrete counter, queue, state
 or peer observations, their benign alternatives and next steps. **Socket rows**
@@ -207,17 +273,13 @@ closed. Schema 1 preferences migrate explicitly to schema 2, retaining the old b
 A supplied initial TUI sample duration seeds first-launch defaults; a saved preference
 takes precedence. Use Settings to update that duration for later launches.
 
-## Security coverage and empty results
+## Signals and empty results
 
-Security checks a short current-network-namespace counter sample and requested local
-sockets. With no matched indicators, it still shows readable counter coverage, socket
-source state and the Unknown attack assessment. Available/partial/unavailable describes
-source collection, not a safe/compromised verdict. Original readings remain accessible.
-
-The SSH and firewall history row opens Diagnostics using the existing selected boot,
-journal scope and search toggles. The row shows whether each search is On/Off. It does
-not change preferences, query another boot or reuse historical findings as live network
-observations. Disabled searches and missing journal access remain separate limitations.
+**Signals** uses the selected investigation and shows matching observations
+and source coverage. For a current counter or socket check, open **Network**.
+For earlier SSH or firewall evidence, open **Investigate** and confirm the
+period and optional boot filter. Missing journal access, disabled searches
+and a search with no matches have different meanings.
 
 Loading, cancellation and unsuccessful collection have their own visible rows even
 when no snapshot exists. Esc cancels; r retries after cancellation/failure. Collection
@@ -225,7 +287,7 @@ starts after the first screen layout so immediate navigation is not reset by tab
 Empty source tables describe this view only: unclassified original records may still
 exist; s explains source coverage and e opens originals.
 
-![Security workspace without warnings, using invented data](previews/workspace-security.svg)
+![Signals showing a synthetic OOM report in the selected period](previews/workspace-security.svg)
 
 ## Current-server decision views
 

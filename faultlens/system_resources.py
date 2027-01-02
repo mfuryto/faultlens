@@ -22,6 +22,9 @@ def validate(data,kind):
             or not isinstance(data.get('limitations'),list) or any(not isinstance(value,str) for value in data['limitations'])
             or not isinstance(data.get('rows'),list) or len(data['rows'])>(512 if kind=='processes' else 256)):
         raise ValueError('Invalid resource report')
+    if kind == 'disks':
+        from .disk_inventory import validate as validate_disks
+        return validate_disks(data)
     identities=set()
     if kind=='processes':
         if type(data.get('clock_ticks_per_second')) is not int or not 0<data['clock_ticks_per_second']<=1000000:
@@ -55,6 +58,16 @@ def validate(data,kind):
             for key in ('target','root','device','filesystem_type','mount_source','mount_options','super_options'):
                 if not isinstance(row[key],str) or len(row[key])>4096:raise ValueError('Invalid mount metadata')
             if type(row['read_only']) is not bool or row['state'] not in {'available','not_probed','unavailable'}:raise ValueError('Invalid mount state')
+            if (ext := row.get('ext4')) is not None:
+                if (row['filesystem_type'] != 'ext4' or row['state'] != 'available' or not isinstance(ext, dict)
+                        or set(ext) != {'errors_count', 'first_error_time', 'last_error_time'}):
+                    raise ValueError('Invalid ext4 evidence')
+                counter(ext['errors_count'])
+                times = [ext[key] for key in ('first_error_time', 'last_error_time') if ext[key] is not None]
+                for value in times:
+                    counter(value)
+                if times and (not ext['errors_count'] or not all(times) or times != sorted(times)):
+                    raise ValueError('Inconsistent ext4 times')
             if row['state']=='available':
                 capacity=row['capacity']
                 for key in ('total_bytes','available_bytes','available_inodes'):counter(capacity[key])
@@ -65,11 +78,15 @@ def validate(data,kind):
                 if type(capacity['read_only_flag']) is not bool:raise ValueError('Invalid mount flags')
                 from .filesystems import capacity as compute_capacity
                 if compute_capacity(SimpleNamespace(**capacity['raw']))!=capacity:raise ValueError('Inconsistent filesystem calculation')
+    if kind == 'filesystems' and 'raid' in data:
+        from .raid_status import validate as validate_raid
+
+        validate_raid(data['raid'])
     return data
 
 
 def read_source(kind,runner,sample_seconds=0.1):
-    if kind not in {'processes','filesystems'}:raise ValueError('Unsupported resource source')
+    if kind not in {'processes','filesystems','disks'}:raise ValueError('Unsupported resource source')
     started=datetime.now(timezone.utc).isoformat()
     source={'state':'unavailable','rows':[],'coverage':{},'reason':'source_not_supported',
             'limitations':['This resource source could not be assessed; no zero/healthy result is inferred.']}
@@ -85,11 +102,15 @@ def read_source(kind,runner,sample_seconds=0.1):
                 source.update(parsed,reason=None)
             except (ValueError,KeyError,TypeError,OverflowError,UnicodeError,RecursionError):source['reason']='unsupported_or_over_limit_output'
     source.update(started_at=started,finished_at=datetime.now(timezone.utc).isoformat())
+    if kind == 'filesystems' and source.get('raid', {}).get('arrays'):
+        from .raid_service_usage import attach
+
+        attach(source['raid']['arrays'], runner)
     return source
 
 
 def attach(data,runner=None,sample_seconds=0.1):
     runner=runner or CommandRunner()
-    for kind in ('processes','filesystems'):
+    for kind in ('processes','filesystems','disks'):
         data[kind]=read_source(kind,runner,sample_seconds)
     data['collected_at']=datetime.now(timezone.utc).isoformat()

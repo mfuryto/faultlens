@@ -1,84 +1,22 @@
 """Show the recorder's current state and the selected inquiry's archive gaps."""
-import re
-
 from .docker_network_watch import MEANING, load_notes
 from .journal import CLOCK_MAPPING_TOLERANCE_US
+from .recording_status import selected_window, service_last_run, unit_properties, unit_state
 
 TIMER = 'faultlens-docker-network.timer'
 SERVICE = 'faultlens-docker-network.service'
 WATCH = 'faultlens-docker-network-watch.service'
 GAP_US = 180_000_000
 MAX_GAPS = 12
-PROPERTIES = {'Id', 'LoadState', 'ActiveState', 'UnitFileState', 'Result', 'ExecMainStartTimestampMonotonic'}
-UNIT_STATES = {'active', 'inactive', 'failed', 'activating', 'deactivating', 'reloading', 'maintenance', 'refreshing'}
-
-
-def unit_properties(result):
-    if result.state != 'completed' or result.returncode not in {0, 1, 4} or len(result.stdout) > 4096:
-        return {}
-    units = {}
-    for block in re.split(r'\n\s*\n', result.stdout.strip()):
-        fields = {}
-        for line in block.splitlines():
-            key, separator, value = line.partition('=')
-            if not separator or key not in PROPERTIES or key in fields or not re.fullmatch(r'[A-Za-z0-9_.-]{0,64}', value):
-                return {}
-            fields[key] = value
-        identity = fields.get('Id')
-        if identity not in {TIMER, SERVICE, WATCH} or identity in units or fields.get('ActiveState') not in UNIT_STATES:
-            return {}
-        units[identity] = fields
-    return units
-
-
-def unit_state(unit):
-    active, load, setting = (unit.get(key) for key in ('ActiveState', 'LoadState', 'UnitFileState'))
-    if load == 'not-found':
-        state = 'Not installed'
-    elif load == 'masked' or setting in {'masked', 'masked-runtime'}:
-        state = 'Masked'
-    elif load != 'loaded':
-        state = 'Unavailable'
-    elif active == 'active':
-        state = 'Active'
-    elif active == 'failed':
-        state = 'Failed'
-    elif active == 'inactive' and setting in {'disabled', 'enabled', 'enabled-runtime'}:
-        state = 'Disabled' if setting == 'disabled' else 'Enabled, inactive'
-    else:
-        state = active.capitalize()
-    result = {'state': state}
-    if setting:
-        result['unit_file_state'] = setting
-    return result
 
 
 def recorder_states(runner):
     reader = getattr(runner, 'read_docker_recorder_state', None)
-    units = unit_properties(reader()) if reader else {}
+    units = unit_properties(reader(), {TIMER, SERVICE, WATCH}) if reader else {}
     timer, watcher = (unit_state(units.get(unit, {})) for unit in (TIMER, WATCH))
-    service = units.get(SERVICE, {})
-    if service.get('LoadState') == 'loaded':
-        if service['ActiveState'] in {'active', 'activating', 'deactivating'}:
-            timer['last_run'] = 'In progress'
-        elif service.get('Result') not in {None, '', 'success'}:
-            timer['last_run'] = f"Failed ({service['Result']})"
-        elif service.get('Result') == 'success' and re.fullmatch(r'[1-9][0-9]{0,19}',
-                                                                service.get('ExecMainStartTimestampMonotonic', '')):
-            timer['last_run'] = 'Succeeded'
+    if last_run := service_last_run(units.get(SERVICE, {})):
+        timer['last_run'] = last_run
     return timer, watcher
-
-
-def selected_window(report):
-    window = report['requested_window']
-    since, until = (window[key] for key in ('since_realtime_us', 'until_realtime_us'))
-    if since is not None and until is not None:
-        return since, until, 'Requested investigation period'
-    journal = [row['reference']['realtime_us'] for child in report['investigations']
-               for row in child['journal_records']]
-    if journal:
-        return min(journal), max(journal), 'Retained journal span in the selected boot'
-    return None, None, 'No retained journal span for the selected boot'
 
 
 def recording_gaps(samples, since, until, archive_state):

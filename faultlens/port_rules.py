@@ -99,16 +99,17 @@ def related(entry,family,protocol,port):
 
 
 def references(indexed,family,protocol,port):
-    refs=[];count=0
+    refs=[]
     for entry in indexed:
         if not related(entry,family,protocol,port):continue
-        count+=1
-        if len(refs)<32:refs.append({'source':entry['source'],'rule_index':entry['rule_index'],'hooks':entry['hooks'],
+        if len(refs) == 32:
+            return refs, True
+        refs.append({'source':entry['source'],'rule_index':entry['rule_index'],'hooks':entry['hooks'],
             'incoming_rule_indices':entry['incoming_rule_indices'],'incoming_preview_capped':entry['incoming_preview_capped'],
             'association':'Literal destination-port predicate' if entry['ports'] and all(v is not None for v,_ in entry['ports']) else 'No resolved destination-port restriction',
             'path':'Candidate incoming chain ancestry only; predicates/order remain unresolved',
             'chain_walk_capped':entry['chain_walk_capped']})
-    return refs,count>len(refs)
+    return refs, False
 
 
 def translations(indexed,sources):

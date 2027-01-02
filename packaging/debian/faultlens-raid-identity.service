@@ -1,0 +1,9 @@
+[Unit]
+Description=Capture RAID member disk identities for FaultLens
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/faultlens record-raid-identity
+TimeoutStartSec=30s
+UMask=0077
+NoNewPrivileges=yes

@@ -59,7 +59,7 @@ are superseded by the Textual tab/table/dialog acceptance review. The new worksp
 uses UserDock's navigation model, while retaining Faultlens's read-only source policy.
 No UserDock account-management operations or project source are incorporated.
 
-Stabilization checks cover all eight sections, typed settings, actual dialog focus,
+Stabilization checks cover all nine sections, typed settings, actual dialog focus,
 arrow navigation, compact SSH layouts, evidence literals, cache/source scope, bounded
 collection/cancellation, normal/interrupt terminal restoration and missing dependencies.
 The optional frontend adds a reviewed, hash-pinned dependency closure; CLI imports
@@ -70,7 +70,7 @@ below two seconds. These are measured regression bounds, not promised total VM R
 Compatibility includes the development Python 3.14 environment and an official
 Debian/Python 3.11 container, tested with read-only source, offline wheel installation,
 no network during tests, no capabilities and CPU/memory/process limits. CI additionally
-runs on Ubuntu 24.04. Containers share a host kernel; actual target-server/SSH and
+runs on Ubuntu 24.04 and 26.04. Containers share a host kernel; actual target-server/SSH and
 small-VPS workload acceptance remain open. Dependency vulnerability scans are dated
 checks, not a guarantee against unknown flaws.
 
@@ -117,7 +117,7 @@ usefulness and cross-server/SSH acceptance remain pending.
 ### Reproducible contrasting-platform gates
 
 The strict baseline now includes native CLI process checks on Ubuntu 24.04/Python
-3.12 and a digest-pinned, non-root/offline/read-only Debian 12/Python 3.11 sequence.
+3.12, Ubuntu 26.04/Python 3.14 and a digest-pinned, non-root/offline/read-only Debian 12/Python 3.11 sequence.
 Debian tests the dependency-free CLI before optional frontend installation, the
 full suite after offline hash-locked installation, and native contracts again.
 See [qualification](architecture/platform-qualification.md). These are automated

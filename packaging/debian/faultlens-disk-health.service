@@ -1,0 +1,9 @@
+[Unit]
+Description=Capture verified SMART and NVMe measurements for FaultLens
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/faultlens record-disk-health
+TimeoutStartSec=6min
+UMask=0077
+NoNewPrivileges=yes

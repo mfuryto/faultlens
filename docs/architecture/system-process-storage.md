@@ -1,10 +1,15 @@
 # Current process and filesystem investigation
 
-System answers two current questions: which retained processes are using CPU or
-resident memory, and which sampled filesystem has little ordinary-user space or
-few available inodes. Health uses the same sources. These measurements never
-explain an earlier incident by themselves and never control a process or repair
-storage. General network/attack investigation remains the next delivery step.
+The System and Storage tabs read one retained `status` report. Opening
+Storage next to Network reuses the startup measurement. Refreshing either
+tab replaces the shared report. A pinned selection in Evidence keeps its
+original report and returns to the originating tab. Health collects its own
+snapshot using the same resource readers.
+
+System highlights process use and storage warnings. Storage puts affected
+arrays, ongoing operations and mount capacity warnings above separate
+inventories of disks, Linux md arrays and filesystems. Current block topology
+links arrays to mounts. Earlier incidents require historical evidence.
 
 ## Process evidence
 
@@ -71,9 +76,144 @@ storage, containers, reserved capacity, permissions and quotas affect interpreta
 No block contents, directory-size traversal, SMART probe, repair or cleanup runs.
 Capacity does not establish integrity, hardware health, throughput or past pressure.
 
+## Whole disks
+
+The disk worker reads the Linux block inventory independently of mount
+capacity. It inspects up to 2,048 entries in `/sys/block` and retains at most
+64 whole disks and 32 Linux md array origins. It recognizes sd, hd, vd, xvd,
+NVMe namespace, mmcblk, pmem and DASD names. Partitions, md, loop devices and
+device-mapper volumes do not become separate disk rows. A controller, guest
+device or namespace can represent only part of the underlying hardware.
+
+The worker checks the kernel device number against `/sys/dev/block` and
+compares identities and mount metadata across two reads. Starting at up
+to 256 block-backed mounts, it follows partitions and kernel dependencies
+through LVM, dm-crypt and md. The graph budget is 256 nodes, 32 dependencies
+per node and 10 nodes per path. One path per mount and disk is retained,
+with up to 16 mount links per disk and 64 overall. Mount targets longer
+than 512 characters are omitted with a coverage note. The worker also
+checks unmounted arrays. A listed RAID dependency can include a spare.
+A supported path through md requires a matching member block link and
+active, in-sync evidence. Missing, moving or overmounted devices and
+unresolved member roles weaken the association.
+
+The inventory never runs smartctl. Explicit checks from the disk list
+reuse the device-health reader and its pinned block descriptor. A check
+requires matching boot ID, disk name, device number, sysfs inode, native
+protocol and a WWID or kernel disk sequence. The binding is verified
+before and after the read. The TUI keeps these results separately from
+the original snapshot and clears them on refresh.
+
+**Check all disks** uses only verified bindings from the active Storage
+snapshot. It runs the same CLI reader sequentially with a ten-second
+deadline per request, including the four-second smartctl limit. A failed
+read leaves that disk unresolved and the run continues. Stopping cancels
+the current reader and retains completed results from this run. The UI
+keeps its review recommendation separate from the device verdict, so a
+reported pass can still warrant follow-up. Tests use [simulated disk
+topology](../../tests/test_disk_inventory.py) and [mixed health reports
+and cancellation](../../tests/test_disk_checks.py).
+
+## Disk health history
+
+[Disk history](../../faultlens/disk_history.py) matches manual checks and
+recorder observations to the current Storage disk inventory. The archive is
+independent of the status report, journal and RAID identity recorder.
+**Save readings** and `record-disk-health` share an atomic merge. Points
+hold validated numeric fields, device name, protocol, verdict, original
+check time, recorder origin and a SHA-256 digest of the identity fields. A recognized
+WWN, EUI or NVMe namespace UUID must be unique among listed disks. Protocol,
+model and size fields must also agree across observations. With no recognized
+stable ID, the digest uses the complete boot-scoped binding including disk
+sequence. Duplicate stable IDs block the match.
+
+Each pair uses adjacent samples and the fields present in both. Decreasing
+cumulative counters make the interval uncertain. Newly set NVMe warning bits
+are identified even if the numeric mask falls. Wear and contextual counters
+remain separate from media errors. The view reports past increases and dates
+without assuming continuous coverage or predicting failure.
+
+The effective user's private state directory holds `faultlens/disk-health.json`
+(mode 0600, 4 MiB limit). Writes take a nonblocking directory lock, reread the
+file, merge new checks and replace it atomically. The latest 4,096 points
+within 90 days are retained at save time. Older points are ignored on read.
+Unsafe, malformed or future-dated archives block the operation. See the
+[simulated history and UI tests](../../tests/test_disk_history.py).
+
+The [daily recorder](../../faultlens/disk_recording.py) checks verified
+bindings sequentially with the same identity rechecks, standby handling
+and timeouts as manual checks. The user service runs at local midnight
+with a six-minute deadline. It has no elevated privileges. A failed or
+skipped read never becomes a zero measurement. The archive keeps one
+bounded last-attempt summary with outcomes by identity and a count of
+excluded disks. Older archives without recorder fields remain readable.
+A TUI save preserves that summary.
+
+Storage reads only the two fixed user units through the bounded recorder
+query. Timer activation, service result, last CLI attempt and actual saved
+points are independent. Coverage uses recorder points for each current
+identity, including explicit CLI runs. A gap spans more than 30 hours
+between points or from the latest point to now. The detail reports the
+total and up to five recent intervals. Missing history before the first
+retained point is unknown. See [recorder tests](../../tests/test_disk_recording.py).
+
+## Disk measurements before a RAID member loss
+
+[RAID trend analysis](../../faultlens/raid_health_trend.py) reads the
+effective account's validated Storage archive once when a retained event
+identifies a disabled member. It anchors rebuilds to the earlier disable.
+It compares up to seven days of saved manual and recorder readings strictly
+before journal receipt, independently of the selected journal window.
+New readings use check completion time. Both timestamps rely on the host
+wall clock. A change between samples cannot be placed more precisely.
+
+New disk points can include a separate digest of the normalized WWN or EUI.
+A verified RAID binding can also retain the exact Storage series key from
+the whole disk, including the boot-scoped binding where applicable. The
+binding must precede the disable in both clocks, meet the existing 30-minute
+same-boot and array-stop limits and agree with journal identifiers.
+A serial-only journal match also requires the same model. Multiple matching
+series or conflicting identifiers prevent assignment. Older points without
+a WWN digest require an independent link to their exact series key.
+
+Only the comparison summary and up to four relevant samples are attached
+to an event. Rising errors, earlier increases and wear use the Storage
+comparison rules. Gaps over 30 hours, incomplete readings, controller scope
+and uncertain identity limit the interpretation. Neither the journal
+SMART assessment nor the root cause is upgraded by this comparison.
+[Regression cases](../../tests/test_raid_health_trend.py) cover replacements,
+timing, identity conflicts and the terminal view.
+
+## RAID filesystem dependencies
+
+For a mounted block device, FaultLens starts at the mount's major and minor
+number. It follows partition parents and sysfs `slaves` links to the first
+Linux md array on each branch. Device-mapper identifiers label LVM and
+dm-crypt layers. The device and dependency paths are rechecked, followed by
+the mount inventory. A changed path is shown as uncertain. The scan is
+bounded to 256 mount rows, 256 block devices and 10 layers. Reports retain
+up to 16 links per array and 64 across the RAID inventory, with gaps shown
+for incomplete topology or capped results.
+
+The mapping covers the current mount namespace. An anonymous filesystem
+device ID, an unavailable link or an inactive logical volume can leave
+impact unresolved. A supported path establishes a dependency that may be
+affected by an array problem. It carries no verdict on the availability
+or integrity of the mounted filesystem.
+
+For potential service impact, a separate bounded worker samples up to 256
+visible processes and 2,048 descriptor records in Linux procfs. The
+worker checks process start ticks and the systemd service cgroup before and
+after collection. It reads an open file or directory's mount ID, inode
+and device metadata without collecting file names or contents. Mount IDs
+are checked again against the Storage snapshot. A matching filesystem
+device in a private mount namespace is possible evidence. Unreadable,
+changing or omitted processes and mounts leave coverage gaps. A timeout
+in this scan leaves the filesystem and array inventory available.
+
 ## Execution and output boundary
 
-Processes and filesystems use independent workers, each with the existing parent
+Processes, filesystems and disks use independent workers, each with the existing parent
 capture deadline of two seconds and a 1 MiB response cap. The process sample interval
 is the existing validated 0.05–1 second setting. Each worker uses isolated stdlib
 Python (`-I -B -S`), no-new-privileges, 128 MiB address space, one CPU second,

@@ -24,6 +24,7 @@ LIMITS=[
 
 def partition(result,since_us,until_us,boot_id=None):
     """Validate the entire captured response before exposing any boot partition."""
+    from .backup_evidence import sanitize
     meta={'command_state':result.state,'returncode':result.returncode,'state':'unavailable',
           'parse_state':'not_attempted','records_retained':0,'record_limit_reached':False}
     if result.state!='completed' or result.returncode!=0: return {},meta
@@ -38,6 +39,8 @@ def partition(result,since_us,until_us,boot_id=None):
             identity=item.get('_BOOT_ID') if isinstance(item,dict) else None
             if not isinstance(identity,str) or not BOOT_ID.fullmatch(identity) or (boot_id is not None and identity!=boot_id):
                 raise ValueError('Invalid boot scope')
+            if sanitize(item):
+                line = json.dumps(item, ensure_ascii=False, separators=(',', ':'))
             groups[identity].append(line)
         for identity,rows in groups.items():
             entries('\n'.join(rows),identity,validator=lambda entry:
@@ -156,11 +159,11 @@ def collect(runner=None,*,sources=None,mode='now',boot_id=None,boot_index=None,s
     from .docker_recording_status import collect as docker_recording_status
 
     archived = load_docker_archive()
+    captured = {}
     if data['selection_state']!='unavailable':
-        queries=['tail']+(['kernel_warnings','systemd_events','resolver_events'] if search_events else [])
+        queries=['tail']+(['kernel_warnings','systemd_events','resolver_events','raid_events','backup_events'] if search_events else [])
         if search_ssh: queries.append('ssh_events')
         if search_firewall: queries.append('firewall_events')
-        captured={}
         for query in queries:
             result=runner.read_journal_window(since_us,until_us,boot_id=boot_id,
                 query=None if query=='tail' else query,system=system_journal)
@@ -261,8 +264,16 @@ def collect(runner=None,*,sources=None,mode='now',boot_id=None,boot_index=None,s
             child['service_resources'] = resources
             if restarts := invocation_resources(child, runner):
                 resources['invocation_resources'] = restarts
+    from .raid_history import build as raid_history
+    storage_inputs = {}
+    data['raid_history'] = raid_history(data, captured.get('raid_events', {}), runner, now_us=now_us,
+                                        storage_inputs=storage_inputs)
     from .system_changes import build as system_changes
     data['system_changes']=system_changes(data,sources,runner)
+    from .storage_incidents import build as storage_incidents
+    data['storage_incidents'] = storage_incidents(data, storage_inputs)
+    from .backup_evidence import build as backup_evidence
+    data['backup_evidence'] = backup_evidence(data, captured.get('backup_events', {}))
     from .root_cause import build
     data['root_cause_overview']=build(data)
     return data
@@ -290,6 +301,15 @@ def story(data):
         if child.get('state')!='available':gaps.append('A boot partition has no usable main journal tail; independent source results remain available.')
     dns_cases = data.get('dns_investigation', {}).get('cases', [])
     if faults:answer='Recorded problems to investigate: '+'; '.join(dict.fromkeys(finding['title'] for finding,child in faults)) +'.'
+    elif any(row['event'] == 'member_disabled' for row in data.get('raid_history', {}).get('events', [])):
+        answer='Linux RAID reported a disabled member. Open RAID history for the affected array and nearby disk evidence.'
+    elif data.get('storage_incidents', {}).get('events'):
+        event = data['storage_incidents']['events'][0]
+        answer = f"{event['event']} reported on {event['device']}. Open Storage incidents to check the timing."
+    elif any(row['event'].endswith('_interrupted') for row in data.get('raid_history', {}).get('events', [])):
+        answer = 'An interrupted RAID consistency operation was reported. Review RAID history for a later completion.'
+    elif data.get('backup_evidence', {}).get('last_failure'):
+        answer = 'A backup or transfer error was reported. Review Backup evidence for retries and later outcomes.'
     elif dns_cases:answer='Recorded DNS or name-resolution failures need review. Wider resolver impact is unverified.'
     elif data['state']=='unavailable':answer='The requested journal evidence could not be assessed. No fault or absence of faults can be established.'
     elif gaps:answer='Available records were checked, but the requested evidence has coverage gaps. What happened remains unverified.'
@@ -318,7 +338,13 @@ def story(data):
     chosen = first_check(data)
     next_step = ('Open a current reading or recorded report for its meaning, original evidence and next investigation.'
                  if chosen is None else chosen[1]['next_step'])
-    if chosen is None and dns_cases:
+    if chosen is None and data.get('storage_incidents', {}).get('events'):
+        next_step = data['storage_incidents']['events'][0].get('assessment', {}).get(
+            'first_check', 'Compare the retained ext4 count with dated errors in Storage.')
+    elif chosen is None and data.get('backup_evidence', {}).get('last_failure'):
+        from .backup_evidence import detail as backup_detail
+        next_step = backup_detail(data['backup_evidence'])['First check']
+    elif chosen is None and dns_cases:
         next_step = dns_cases[0]['first_check']
     return {'answer':answer,'assessment':assessment,'scope':scope,'next':next_step,
             'cause':'Underlying cause: Unknown. Current readings are not evidence of past conditions.',
@@ -355,6 +381,61 @@ def render(data,out):
     print('Faultlens - Investigate (read-only)',file=out)
     for key in ('answer','scope','cause'):line(out,view[key])
     line(out, 'Next check: '+view['next'])
+    if data.get('backup_evidence', {}).get('events'):
+        from .backup_evidence import detail as backup_detail
+        print('\nBackup evidence', file=out)
+        for label, values in backup_detail(data['backup_evidence']).items():
+            for value in values if isinstance(values, list) else [values]:
+                line(out, label + ' | ' + value)
+    if data.get('storage_incidents', {}).get('events'):
+        from .storage_incidents import detail as incident_detail
+        print('\nStorage incidents', file=out)
+        for label, values in incident_detail(data['storage_incidents']).items():
+            for value in values if isinstance(values, list) else [values]:
+                line(out, label + ' | ' + value)
+    if raid := data.get('raid_history'):
+        from .investigation import utc
+        from .raid_history import coverage_detail, coverage_lines, event_cells
+        from .raid_health_trend import detail as trend_detail
+
+        print('\nRAID history', file=out)
+        if not raid['events']:
+            line(out, 'No supported RAID event was retained. Historical RAID health is unknown.')
+        for row in raid['events']:
+            when, device, event, assessment = event_cells(row)
+            line(out, f'{when} | {device} | {event} | Disk link {assessment}')
+            if trend := row.get('pre_failure_health'):
+                for label, value in trend_detail(trend).items():
+                    for item in value if isinstance(value, list) else [value]:
+                        line(out, f'{label} | {item}', '  ')
+            line(out, row['disk_link']['reason'], '  ')
+            if assessment := row.get('storage_assessment'):
+                from .storage_incidents import explanation
+                for value in explanation(assessment):
+                    line(out, value, '  ')
+            for gap in coverage_lines(row):
+                line(out, 'Data coverage | ' + gap, '  ')
+            if identity := row.get('historical_identity'):
+                identifiers = ' / '.join(identity['identifiers'][key] for key in ('wwn', 'serial')
+                                         if key in identity['identifiers'])
+                line(out, 'Historical disk identity | ' + (identifiers or identity['status']), '  ')
+            if saved := row.get('archived_identity'):
+                line(out, f"Saved disk identity link | {saved['status']} | {saved['reason']}", '  ')
+                observations = ([saved['event_observation']] if saved['event_observation'] else [])
+                for item in observations + saved['related_observations']:
+                    line(out, f"{utc(item['realtime_us'])} | {item['array']} / {item['member']} | boot {item['boot_id']}", '    ')
+            if historical := row.get('historical_health'):
+                line(out, f"Historical SMART/NVMe | {historical['status']} | {historical['reason']}", '  ')
+                if excluded := historical.get('identity_excluded_count'):
+                    line(out, f'Reports excluded by disk identity | {excluded}', '  ')
+                for item in historical['reports']:
+                    line(out, utc(item['reference']['realtime_us']) + ' | ' + item['message'], '    ')
+        if current := raid.get('current_device_health'):
+            line(out, 'Current device health | Not checked. ' + current['scope'])
+        line(out, 'Data coverage', '  ')
+        for label, value in coverage_detail(raid).items():
+            for item in value if isinstance(value, list) else [value]:
+                line(out, f'{label} | {item}', '    ')
     if recording := data.get('docker_network_recording'):
         from .docker_recording_status import detail as recording_detail
 

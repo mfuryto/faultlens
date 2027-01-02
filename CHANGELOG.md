@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.6.0
+
+- Open Storage next to Network to check disks, Linux md arrays, remaining
+  redundancy, rebuild progress and affected mounts and services.
+- Compare saved SMART and NVMe readings across device renames. Optional user
+  timers record disk health and RAID member identities. Both default to off.
+- Investigate member losses, consistency checks, ext4 errors and journal
+  failures alongside earlier I/O, controller, DMA and kernel evidence.
+- Review local backup and rclone reports separately from restore verification.
+- Include Ubuntu 26.04 in platform and package qualification alongside
+  Debian 12 and Ubuntu 24.04.
+
 ## 1.5.0
 
 - Investigate checks historical workload and service resources, service recovery,

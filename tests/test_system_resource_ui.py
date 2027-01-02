@@ -6,6 +6,7 @@ from textual.widgets import DataTable
 from faultlens.filesystems import capacity
 from faultlens.textual_app import FaultlensApp,SourceDialog,DetailDialog,RawDialog,ServiceDialog
 from faultlens.tui_model import Session
+from faultlens.workspace import STORAGE
 from tests.support import SyntheticRunner,SyntheticSources
 from tests.system_resource_fixtures import fs_values
 from tests.test_service import service_report
@@ -23,7 +24,10 @@ class SystemResourceWorkspaceTests(unittest.IsolatedAsyncioTestCase):
 
     async def open_source(self,app,pilot,kind):
         await pilot.pause(0.01)
-        app.query_one('#grid-0',DataTable).move_cursor(row=next(i for i,row in enumerate(app.entries[0]) if row.kind==kind))
+        page = STORAGE if kind == 'filesystems' else 0
+        app.select_page(page)
+        await pilot.pause()
+        app.query_one(f'#grid-{page}',DataTable).move_cursor(row=next(i for i,row in enumerate(app.entries[page]) if row.kind==kind))
         await pilot.press('enter');self.assertIsInstance(app.screen,SourceDialog)
         return app.screen
 

@@ -22,7 +22,8 @@ constants.DRIVER=None
 
 from . import __version__
 from .tui_model import Session,Settings,escaped,brief
-from .workspace import TABS,page_table,source_table,detail_text,collection_entry,Entry
+from .workspace import (STORAGE, TABS, TAB_ORDER, snapshot_page, storage_coverage,
+                        page_table, source_table, detail_text, collection_entry, Entry)
 from .presentation import guide
 from .evidence_links import resolve
 from . import ui_collection
@@ -32,8 +33,24 @@ def literal(value):
     styles={'critical':'bold red','warning':'yellow','unavailable':'dim','partial':'yellow',
             'Allowed':'green','Blocked':'bold red','Source dependent':'yellow','Address/interface dependent':'yellow','Unresolved':'yellow','No INPUT chains':'cyan',
             'Interface dependent':'yellow','Source/interface dependent':'yellow',
-            'available':'green','normal':'green','Critical':'bold red','Review':'yellow','Gap':'yellow','Partial':'yellow','Measured':'cyan','Confirmed':'cyan','Possible':'yellow','Unknown':'dim'}
+            'Worsening':'bold red','Earlier rise':'yellow','Wear':'cyan',
+            'available':'green','normal':'green','Critical':'bold red','Review':'yellow','Gap':'yellow','Partial':'yellow','Measured':'cyan','Warning':'bold red','Uncertain':'yellow','Degraded':'yellow','Inactive':'yellow','Broken':'bold red','Confirmed':'cyan','Possible':'yellow','Unknown':'dim'}
     return Text(json.dumps(str(value),ensure_ascii=True)[1:-1],style=styles.get(str(value),''))
+
+
+class WorkspaceFooter(Footer):
+    """Keep the mounted shortcuts when focus changes without changing their actions."""
+
+    _shown = None
+
+    async def recompose(self):
+        if not self.is_attached or self.screen is not self.app.screen:
+            return
+        shown = tuple((binding, enabled, tooltip)
+                      for _, binding, enabled, tooltip in self.screen.active_bindings.values() if binding.show)
+        if shown != self._shown:
+            self._shown = shown
+            await super().recompose()
 
 
 class WorkspaceTabs(TabbedContent):
@@ -60,6 +77,21 @@ class ActionBar(Grid):
         columns=max(1,min(len(buttons),(self.size.width+1)//(width+1)))
         self.styles.grid_size_columns=columns
         self.styles.height=(len(buttons)+columns-1)//columns
+
+
+class StorageActions(ActionBar):
+    """Keep room for storage evidence when several actions wrap on a small console."""
+    labels = {'device-health': ('Health', 'Read device health'),
+              'raid-metadata': ('Metadata', 'Read RAID metadata'),
+              'raid-progress': ('Progress', 'Watch progress'),
+              'investigate-raid-array': ('History', 'Investigate RAID events')}
+
+    def fit_buttons(self):
+        for button in self.query(Button):
+            if button.id in self.labels:
+                short, full = self.labels[button.id]
+                button.label = short if self.size.width < 60 else full
+        super().fit_buttons()
 
 
 class RawDialog(ModalScreen):
@@ -113,10 +145,16 @@ class DetailDialog(ModalScreen):
         super().__init__(); self.entry=entry; self.data=data
 
     def compose(self):
+        actions = StorageActions if self.entry.kind in {'raid_array', 'disk'} else ActionBar
+        title = self.entry.cells[0]
+        detail = self.entry.detail or {}
+        if self.entry.kind == 'raid_array' and detail.get('Array') == title and detail.get('Condition'):
+            title += ' | ' + detail['Condition']
+            detail = {key: value for key, value in detail.items() if key not in {'Array', 'Condition'}}
         with Vertical(classes='dialog'):
-            yield Static(literal(self.entry.cells[0]),classes='dialog-title')
-            with VerticalScroll(): yield Static(Text(detail_text(self.entry.detail or {})),markup=False)
-            with ActionBar(classes='buttons'):
+            yield Static(literal(title),classes='dialog-title')
+            with VerticalScroll(): yield Static(Text(detail_text(detail)),id='detail-body',markup=False)
+            with actions(classes='buttons'):
                 yield Button('Original',id='original')
                 if self.entry.kind in {'finding','root_cause_hypothesis','system_change_record'}: yield Button('Records',id='references')
                 if (self.entry.navigation or {}).get('baseline_records'):
@@ -136,17 +174,37 @@ class DetailDialog(ModalScreen):
                     if self.entry.original.get('socket_indices'):yield Button('Socket rows',id='network-sockets')
                 if self.entry.kind=='process' and self.entry.original.get('service'):
                     yield Button('Reported service',id='process-service')
+                if self.entry.kind == 'disk' and self.entry.original['binding']:
+                    yield Button('Read device health', id='device-health')
                 if self.entry.kind == 'filesystem':
                     from .device_health import supports_mount
 
                     if supports_mount(self.entry.original):
                         yield Button('Read device health', id='device-health')
+                if self.entry.kind == 'raid_array' and self.entry.original['members']:
+                    yield Button('Members', id='raid-members')
+                if self.entry.kind == 'raid_array':
+                    yield Button('Read RAID metadata', id='raid-metadata')
+                    from .raid_progress import OPERATIONS
+
+                    if self.entry.original.get('action') in OPERATIONS:
+                        yield Button('Watch progress', id='raid-progress')
+                if self.entry.kind == 'raid_member' and self.entry.original.get('disk_link'):
+                    yield Button('Read device health', id='device-health')
+                if self.entry.kind == 'raid_history_event' and self.entry.original['member']:
+                    yield Button('Current disk health', id='current-raid-health')
                 if 'Timeline position' in (self.entry.detail or {}): yield Button('Position',id='position')
                 if self.entry.kind in {'boot', 'omitted_boot'}:
                     yield Button('Investigate this boot', id='select-boot', variant='primary')
                 yield Button('Close',id='close')
-            with ActionBar(classes='buttons'):
+            with actions(classes='buttons'):
                 yield Button('Evidence',id='pin-evidence')
+                if self.entry.kind == 'raid_array':
+                    yield Button('Investigate RAID events', id='investigate-raid-array')
+                    if self.entry.original.get('service_impact', {}).get('services'):
+                        yield Button('Services', id='raid-services')
+                if self.entry.kind == 'raid_history_event':
+                    yield Button('Current array', id='current-raid-array')
                 if self.entry.kind=='history_event':
                     yield Button('Investigate period',id='history-period')
                     if self.entry.navigation.get('record') is not None:yield Button('Recorded message',id='history-record')
@@ -251,6 +309,38 @@ class DetailDialog(ModalScreen):
         elif event.button.id=='process-service' and self.entry.kind=='process':
             unit=self.entry.original['service']
             self.app.push_screen(ServiceDialog(Entry((unit,),{'unit':unit},None,'service'),self.data))
+        elif event.button.id == 'raid-members':
+            self.app.push_screen(SourceDialog(Entry(('RAID members',), self.entry.original, kind='raid_members'), self.data))
+        elif event.button.id == 'raid-services':
+            from .system_resource_views import raid_service_detail
+
+            source = self.entry.original['service_impact']
+            self.app.push_screen(SourceDialog(Entry(('Potentially affected services',), source,
+                                                   raid_service_detail(source), 'raid_services'), self.data))
+        elif event.button.id == 'raid-metadata':
+            self.app.push_screen(RaidMetadataDialog(self.entry.original['name']))
+        elif event.button.id == 'raid-progress':
+            self.app.push_screen(RaidProgressDialog(self.entry.original['name']))
+        elif event.button.id == 'device-health' and self.entry.kind == 'disk':
+            from .system_resource_views import disk_view
+
+            def update(report):
+                disk = self.entry.original
+                if self.data is self.app.snapshots.get(0):
+                    self.app.disk_checks[disk['device']] = report
+                cells, detail = disk_view(disk, self.data['disks'], report)
+                self.entry = replace(self.entry, cells=cells, detail=detail)
+                self.query_one('#detail-body', Static).update(Text(detail_text(detail)))
+
+            self.app.push_screen(DeviceHealthDialog(disk=self.entry.original['binding'], on_result=update))
+        elif event.button.id == 'device-health' and self.entry.kind == 'raid_member':
+            self.app.push_screen(DeviceHealthDialog(raid_member=self.entry.original['disk_link']))
+        elif event.button.id == 'current-raid-health':
+            row = self.entry.original
+            self.app.push_screen(DeviceHealthDialog(current_member=(row['array'], row['member'])))
+        elif event.button.id in {'investigate-raid-array', 'current-raid-array'}:
+            event.button.disabled = True
+            self.run_worker(self.open_raid_followup(event.button))
         elif event.button.id == 'device-health':
             self.app.push_screen(DeviceHealthDialog(self.entry.original['device'], self.entry.original['mount_id']))
         elif event.button.id=='service-context' and self.entry.kind=='service_message':
@@ -297,6 +387,43 @@ class DetailDialog(ModalScreen):
             self.app.persist_settings()
             self.app.notice='Optional boot filter selected. Investigate loads the explicitly selected context.'; self.app.update_status()
         else: self.dismiss()
+
+    async def open_raid_followup(self, button):
+        from .raid_navigation import current_candidates, followup_settings
+        from .workspace import current_raid_entry, related_raid_entry
+
+        app = self.app
+        current = button.id == 'current-raid-array'
+        label = button.label
+        button.label = 'Reading…'
+        try:
+            options = replace(app.session.settings)
+            if current:
+                snapshot = await app.collector(0, options)
+                source = current_candidates(self.entry.original, snapshot)
+                matches = source['candidates']
+                target = (current_raid_entry(matches[0], source)
+                          if len(matches) == 1 and matches[0]['array']['name'] == self.entry.original['array'] else
+                          Entry(('Current Storage',), source,
+                                {'Current storage sampled at': source['time'] or 'Not verified',
+                                 'What it means': source['message']}, 'raid_current_matches'))
+            else:
+                snapshot = app.snapshots.get(5)
+                if not snapshot or snapshot.get('command') != 'investigate' or 'raid_history' not in snapshot:
+                    import time
+
+                    snapshot = await app.collector(5, followup_settings(options, time.time_ns() // 1000))
+                target = related_raid_entry(self.entry.original, snapshot)
+        except (OSError, ValueError, TimeoutError, KeyError, TypeError) as error:
+            title = 'Current RAID array' if current else 'Investigate RAID history'
+            snapshot = self.data
+            target = Entry((title,), None, {'Coverage': ui_collection.failure_message(title, error)})
+        finally:
+            if self.is_mounted:
+                button.label = label
+                button.disabled = False
+        if self.is_mounted and app.screen is self:
+            app.open_entry(target, snapshot)
 
 
 class ServiceDialog(ModalScreen):
@@ -665,37 +792,82 @@ class SourceDialog(ModalScreen):
             if self.entry.kind == 'dns_investigation':
                 hint = ('Resolver and lookup health remain unknown without supporting records.' if not self.entries else
                         'Open a report for its service, invocation, journal evidence and first check.')
-            yield Static(literal(hint),classes='hint')
+            if self.entry.kind == 'raid_arrays':
+                hint = 'Open an array for member states, rebuild progress and coverage.'
+            if self.entry.kind == 'disks':
+                hint = 'Enter opens disk details and health checks. (?) marks an uncertain mount. Press s for coverage.'
+            if self.entry.kind == 'filesystems':
+                hint = 'Open a mount for available space, inode counts and device health where supported.'
+            if self.entry.kind == 'raid_history':
+                hint = ('Matches use the retained investigation. Open Data coverage for its time window, boot and recording gaps.'
+                        if 'focus_array' in self.entry.original else
+                        'Open an event for its RAID report and disk evidence, or Data coverage for recording status and gaps.')
+            if self.entry.kind == 'raid_current_matches':
+                hint = self.entry.original['message']
+            yield Static(literal(hint),id='source-hint',classes='hint')
             yield DataTable(id='source-table',cursor_type='row',zebra_stripes=True)
             empty='No session rows reported; this does not establish that nobody is logged in. s explains coverage.' if self.entry.kind=='login_sessions' else 'No rows in this view. Events may still exist; s explains coverage, e opens originals.'
+            if self.entry.kind == 'disks':
+                empty = ('No supported whole disk names were visible.' if state == 'available'
+                         else 'The disk inventory is incomplete or unavailable. Press s for coverage.')
+            if self.entry.kind == 'filesystems':
+                empty = 'No mount measurements were retained. Press s to check filesystem coverage.'
+            if self.entry.kind == 'raid_arrays':
+                empty = ('No Linux md arrays were visible.' if state == 'available'
+                         else 'Linux RAID inventory could not be assessed. Press s for coverage.')
+            if self.entry.kind == 'raid_history' and 'focus_array' in self.entry.original:
+                empty = 'No related RAID event was retained in this investigation. Open Data coverage for scope and gaps.'
+            if self.entry.kind == 'raid_current_matches':
+                empty = 'Current and historical array identities remain unresolved.'
             if (self.entry.navigation or {}).get('network_context_source'):
                 detail=self.entry.detail or {}
                 empty=detail.get('What it means',empty)+'\n'+' '.join(detail.get('What you can do',[]))
             yield Static(literal(empty),id='source-empty',classes='hint',markup=False)
-            with ActionBar(classes='buttons'):
-                yield Button('Previous',id='previous'); yield Button('Next',id='next'); yield Button('Back',id='back')
+            if self.entry.kind != 'disks' or len(self.entries) > self.PAGE_SIZE:
+                with ActionBar(classes='buttons'):
+                    yield Button('Previous',id='previous'); yield Button('Next',id='next'); yield Button('Back',id='back')
             with ActionBar(classes='buttons'):
                 yield Button('Evidence',id='pin-evidence')
+                if self.entry.kind == 'disks' and len(self.entries) <= self.PAGE_SIZE:
+                    yield Button('Back', id='back')
                 if self.entry.kind == 'dns_investigation':
                     yield Button('Current resolver', id='resolver-context')
+                if self.entry.kind == 'raid_arrays':
+                    yield Button('Save disk identities', id='record-raid-identity')
+                if self.entry.kind == 'raid_history':
+                    yield Button('Data coverage', id='raid-data-coverage')
 
     def on_mount(self):
         self.rebuild_table()
         self.query_one(DataTable).focus()
 
+    def on_screen_resume(self):
+        if self.entry.kind == 'disks' and self.data is self.app.snapshots.get(0) and self.app.disk_checks:
+            from .workspace import disk_rows
+
+            self.entries = disk_rows(self.entry.original, self.app.disk_checks)
+            self.rebuild_table()
+
     def on_resize(self,event):
-        if self.is_mounted and self.entry.kind in {'historical_baseline','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','observations','interfaces','failed_services','scope_details','login_sessions','service_messages','processes','filesystems'}:
+        if self.is_mounted and self.entry.kind in {'historical_baseline','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','observations','interfaces','failed_services','scope_details','login_sessions','service_messages','processes','filesystems','disks','raid_arrays','raid_members'}:
             self.call_after_refresh(self.rebuild_table)
 
     def rebuild_table(self):
         table=self.query_one(DataTable); selected=table.cursor_row; table.clear(columns=True)
-        if self.entry.kind in {'historical_baseline','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','observations','interfaces','failed_services','scope_details','login_sessions','service_messages','processes','filesystems'}:
-            weights=([.38,.34,.28] if self.entry.kind=='historical_baseline' else
+        if self.entry.kind in {'historical_baseline','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','observations','interfaces','failed_services','scope_details','login_sessions','service_messages','processes','filesystems','disks','raid_arrays','raid_members'}:
+            weights=([.23,.15,.35,.27] if self.entry.kind=='raid_arrays' else
+                    [.29,.21,.22,.28] if self.entry.kind=='disks' else
+                    [.30,.30,.19,.21] if self.entry.kind=='filesystems' else
+                    [.38,.34,.28] if self.entry.kind=='historical_baseline' else
                     [.20,.13,.30,.37] if self.entry.kind=='login_sessions' else
                     [.20,.12,.20,.48] if self.entry.kind in {'firewall_sources','ports_sources'} else
                     [0.40,0.12,0.48] if len(self.columns)==3 else [0.28,0.26,0.14,0.32])
             usable=max(12,self.app.size.width-8-2*len(self.columns))
-            for column,weight in zip(self.columns,weights): table.add_column(column,width=max(3,int(usable*weight)))
+            if self.entry.kind == 'disks' and self.app.size.width < 70:
+                table.add_column('Disk', width=max(8, self.app.size.width - 27))
+                table.add_column('Health', width=14)
+            else:
+                for column,weight in zip(self.columns,weights): table.add_column(column,width=max(3,int(usable*weight)))
         else: table.add_columns(*self.columns)
         self.populate()
         if table.row_count: table.move_cursor(row=min(selected,table.row_count-1))
@@ -704,11 +876,17 @@ class SourceDialog(ModalScreen):
         table=self.query_one(DataTable); table.clear()
         self.query_one('#source-empty',Static).display=not self.entries
         for index in range(self.page_offset,min(len(self.entries),self.page_offset+self.PAGE_SIZE)):
-            table.add_row(*(literal(c) for c in self.entries[index].cells),key=str(index))
+            cells = self.entries[index].cells
+            if self.entry.kind == 'disks' and len(table.columns) == 2:
+                cells = cells[0].split(' | ')[0], cells[2]
+            table.add_row(*(literal(c) for c in cells),key=str(index))
         title=self.heading+' | '+str(self.page_offset+1 if self.entries else 0)+'-'+str(min(len(self.entries),self.page_offset+self.PAGE_SIZE))+'/'+str(len(self.entries))
         self.query_one('.dialog-title',Static).update(literal(title))
-        self.query_one('#previous',Button).disabled=self.page_offset==0
-        self.query_one('#next',Button).disabled=self.page_offset+self.PAGE_SIZE>=len(self.entries)
+        if self.entry.kind == 'disks':
+            self.query_one('#source-hint', Static).display = self.app.size.height >= 16 and bool(self.entries)
+        if self.query('#previous'):
+            self.query_one('#previous',Button).disabled=self.page_offset==0
+            self.query_one('#next',Button).disabled=self.page_offset+self.PAGE_SIZE>=len(self.entries)
 
     def action_next_page(self):
         if self.page_offset+self.PAGE_SIZE<len(self.entries): self.page_offset+=self.PAGE_SIZE; self.populate()
@@ -717,14 +895,43 @@ class SourceDialog(ModalScreen):
     def on_button_pressed(self,event):
         event.stop()
         if event.button.id=='pin-evidence':self.action_evidence()
+        elif event.button.id == 'raid-data-coverage': self.action_summary()
         elif event.button.id == 'resolver-context':
             self.app.push_screen(ResolverContextDialog())
+        elif event.button.id == 'record-raid-identity':
+            event.button.disabled = True
+            self.query_one('#source-hint', Static).update(literal('Reading and saving current member identities…'))
+            self.run_worker(self.record_raid_identity())
         elif event.button.id=='next': self.action_next_page()
         elif event.button.id=='previous': self.action_previous_page()
         else: self.dismiss()
 
     def on_data_table_row_selected(self,event):
         event.stop(); self.app.open_entry(self.entries[int(event.row_key.value)],self.data)
+
+    def on_data_table_row_highlighted(self, event):
+        if self.entry.kind == 'raid_history' and event.row_key.value is not None:
+            event.stop()
+            detail = self.entries[int(event.row_key.value)].detail
+            change = detail.get('Before member loss')
+            hint = ('Before member loss | ' + change if change else
+                    'No single disabled member identified. Open the event for journal evidence.')
+            self.query_one('#source-hint', Static).update(literal(hint))
+        if self.entry.kind == 'raid_arrays' and event.row_key.value is not None:
+            event.stop()
+            detail = self.entries[int(event.row_key.value)].detail
+            self.query_one('#source-hint', Static).update(literal('First check | ' + detail['First check']))
+
+    async def record_raid_identity(self):
+        try:
+            report = await ui_collection.collect_arguments(['record-raid-identity', '--json'])
+            message = (f"Saved {report['members_recorded']} member identities. "
+                       f"{report['members_skipped']} skipped. Open a new investigation to use them.")
+        except (OSError, ValueError, TimeoutError, KeyError):
+            message = 'No RAID identities were saved. Check local archive access and whether the members expose stable identifiers.'
+        if self.is_mounted:
+            self.query_one('#source-hint', Static).update(literal(message))
+            self.query_one('#record-raid-identity', Button).disabled = False
 
     def action_evidence(self):self.app.show_evidence(self.entry,self.data)
     def action_original(self): self.app.push_screen(RawDialog(self.entry.original))
@@ -736,8 +943,14 @@ class SourceDialog(ModalScreen):
         from .crash_presentation import source_view
         source=self.entry.original
         explain={'sockets':snapshot_view,'atop':recording_view,'historical_baseline':baseline_detail,'pstore':source_view,'pstore_archive':source_view}
-        if self.entry.kind == 'dns_investigation' or (self.entry.navigation or {}).get('network_context_source'):detail=self.entry.detail
-        elif self.entry.kind in {'port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','observations','interfaces','failed_services','scope_details','login_sessions','service_messages','processes','filesystems'}: detail=self.entry.detail or {'What it means':'Retained source rows only; open an individual row for context.'}
+        if self.entry.kind == 'raid_history':
+            from .raid_history import coverage_detail
+
+            detail = {**(self.entry.detail or {}), **coverage_detail(source)}
+            self.app.push_screen(DetailDialog(Entry(('RAID history | Data coverage',), source, detail), self.data))
+            return
+        if self.entry.kind in {'dns_investigation', 'raid_current_matches', 'raid_services'} or (self.entry.navigation or {}).get('network_context_source'):detail=self.entry.detail
+        elif self.entry.kind in {'port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','observations','interfaces','failed_services','scope_details','login_sessions','service_messages','processes','filesystems','disks','raid_arrays','raid_members'}: detail=self.entry.detail or {'What it means':'Retained source rows only; open an individual row for context.'}
         elif self.entry.kind in explain: detail=explain[self.entry.kind](source)
         else:
             detail={'Source':self.entry.cells[0],'State':source.get('state','retained') if isinstance(source,dict) else 'retained reports',
@@ -920,13 +1133,357 @@ class ResolverContextDialog(ModalScreen):
             await asyncio.gather(self.read_task, return_exceptions=True)
 
 
+class RaidProgressDialog(ModalScreen):
+    BINDINGS = [Binding('escape', 'dismiss', 'Close')]
+
+    def __init__(self, array):
+        super().__init__()
+        self.array = array
+        self.read_task = None
+
+    def compose(self):
+        from .raid_progress import WAIT_SECONDS
+
+        with Vertical(classes='dialog'):
+            yield Static(literal('RAID progress · ' + self.array), classes='dialog-title')
+            with VerticalScroll():
+                yield Static(f'Comparing kernel readings over about {WAIT_SECONDS} seconds…',
+                             id='raid-progress-result', markup=False)
+            with ActionBar(classes='buttons'):
+                yield Button('Close', id='close-raid-progress')
+
+    def on_mount(self):
+        self.read_task = asyncio.create_task(self.collect())
+
+    async def collect(self):
+        from .system_resource_views import raid_watch_detail
+
+        try:
+            report = await ui_collection.collect_raid_progress(self.array)
+            message = detail_text(raid_watch_detail(report))
+        except (OSError, ValueError, TimeoutError):
+            message = 'The RAID progress readings could not be completed.'
+        self.query_one('#raid-progress-result', Static).update(Text(message))
+
+    def on_button_pressed(self, event):
+        if event.button.id == 'close-raid-progress':
+            self.dismiss()
+
+    async def on_unmount(self):
+        if self.read_task is not None and not self.read_task.done():
+            self.read_task.cancel()
+            await asyncio.gather(self.read_task, return_exceptions=True)
+
+
+class RaidMetadataDialog(ModalScreen):
+    BINDINGS = [Binding('escape', 'dismiss', 'Close')]
+
+    def __init__(self, array):
+        super().__init__()
+        self.array = array
+        self.read_task = None
+
+    def compose(self):
+        with Vertical(classes='dialog'):
+            yield Static(literal('RAID metadata · ' + self.array), classes='dialog-title')
+            yield Input(placeholder='Optional extra device, e.g. sdb1', id='raid-candidate', max_length=64)
+            with VerticalScroll():
+                yield Static('Read current members and the optional device with mdadm.', id='raid-metadata-result', markup=False)
+            with ActionBar(classes='buttons'):
+                yield Button('Read', id='read-raid-metadata')
+                yield Button('Close', id='close-raid-metadata')
+
+    def on_button_pressed(self, event):
+        if event.button.id == 'close-raid-metadata':
+            self.dismiss()
+        elif event.button.id == 'read-raid-metadata' and self.read_task is None:
+            candidate = self.query_one('#raid-candidate', Input).value.strip()
+            event.button.disabled = True
+            self.read_task = asyncio.create_task(self.collect(candidate))
+
+    async def collect(self, candidate):
+        from .raid_metadata import detail
+
+        result = self.query_one('#raid-metadata-result', Static)
+        result.update('Reading RAID metadata…')
+        try:
+            report = await ui_collection.collect_raid_metadata(self.array, candidate)
+            result.update(Text(detail_text(detail(report))))
+        except (OSError, ValueError, TimeoutError):
+            result.update('The read could not be completed. Use a kernel device name such as sdb1.')
+        finally:
+            self.read_task = None
+            if self.is_mounted:
+                self.query_one('#read-raid-metadata', Button).disabled = False
+
+    async def on_unmount(self):
+        if self.read_task is not None:
+            self.read_task.cancel()
+            await asyncio.gather(self.read_task, return_exceptions=True)
+
+
+class DiskHistoryDialog(ModalScreen):
+    """Preview the latest checks against local samples before choosing to save."""
+    BINDINGS = [Binding('escape', 'dismiss', 'Back')]
+
+    def __init__(self, data):
+        super().__init__()
+        self.data = data
+        self.rows = []
+        self.message = ''
+
+    def compose(self):
+        with Vertical(classes='dialog'):
+            yield Static('Disk history', classes='dialog-title')
+            yield Static('', id='recording-status', classes='hint')
+            yield Static('Reading local history…', id='history-status', classes='hint')
+            yield DataTable(cursor_type='row', zebra_stripes=True)
+            yield Static('', id='history-reason', classes='hint')
+            with ActionBar(classes='buttons'):
+                yield Button('Save readings', id='save-readings', disabled=True)
+                yield Button('Recording', id='disk-recording', disabled=True)
+                yield Button('Back', id='close-history')
+
+    async def on_mount(self):
+        await self.load_history()
+
+    async def on_button_pressed(self, event):
+        event.stop()
+        if event.button.id == 'save-readings':
+            await self.load_history(save=True)
+        elif event.button.id == 'disk-recording':
+            entry = Entry(('Disk recording',), self.recording_detail, self.recording_detail, 'disk_recording')
+            self.app.open_entry(entry, self.data)
+        else:
+            self.dismiss()
+
+    async def load_history(self, save=False):
+        from .disk_recording import view
+
+        button = self.query_one('#save-readings', Button)
+        button.disabled = True
+        result = await asyncio.to_thread(view, self.data['disks'], dict(self.app.disk_checks), save=save)
+        self.recording_detail = result['recording_detail']
+        self.query_one('#recording-status', Static).update(literal(result['summary']))
+        self.query_one('#disk-recording', Button).disabled = False
+        self.rows = result['rows']
+        self.message = result['message']
+        button.disabled = not result['can_save']
+        self.draw_history()
+        if self.rows:
+            self.query_one(DataTable).focus()
+        else:
+            self.query_one('#disk-recording', Button).focus()
+
+    def on_resize(self):
+        if self.message:
+            self.draw_history()
+
+    def draw_history(self):
+        table = self.query_one(DataTable)
+        selected = table.cursor_row
+        width = int(self.app.size.width * .96)
+        small = self.app.size.height < 14
+        self.query_one('#save-readings', Button).label = 'Save' if width < 52 else 'Save readings'
+        self.query_one(ActionBar).fit_buttons()
+        rising = sum(row['trend'] == 'Worsening' for row in self.rows)
+        title = 'Disk history' + (f' | {rising} worsening' if rising else '')
+        if self.data['disks']['state'] != 'available':
+            title += ' | Partial' if small else ' | Partial inventory'
+        self.query_one('.dialog-title', Static).update(literal(title))
+        self.query_one('#recording-status', Static).styles.max_height = 1 if small else 2
+        status = self.query_one('#history-status', Static)
+        status.styles.max_height = 1 if small and self.rows else 3
+        status.update(literal(self.message))
+        table.clear(columns=True)
+        table.add_column('Disk', width=14)
+        table.add_column('Trend', width=12)
+        if width >= 60:
+            table.add_column('Change or limit', width=width - (72 if width >= 104 else 50 if width >= 78 else 38))
+        if width >= 78:
+            table.add_column('Recorder', width=10)
+        if width >= 104:
+            table.add_column('Last check (UTC)', width=19)
+        for i, row in enumerate(self.rows):
+            cells = [row['name'], row['trend']]
+            if width >= 60:
+                cells.append(row['reason'])
+            if width >= 78:
+                cells.append(row['recording'])
+            if width >= 104:
+                cells.append(row['latest'] or '-')
+            table.add_row(*(literal(cell) for cell in cells), key=str(i))
+        table.move_cursor(row=selected)
+        self.show_reason()
+
+    def show_reason(self):
+        hint = self.query_one('#history-reason', Static)
+        if not self.rows:
+            hint.update('')
+            return
+        hint.styles.max_height = 1 if self.app.size.height < 14 else 3
+        row = self.rows[self.query_one(DataTable).cursor_row]
+        reason = row['reason']
+        if self.app.size.width >= 110 and len(reason) <= int(self.app.size.width * .96) - 72:
+            reason = row['detail']['Next check']
+        if self.app.size.width < 82:
+            reason += ' | Recorder ' + row['recording']
+        hint.update(literal(reason + ' | Enter for readings and gaps.'))
+
+    def on_data_table_row_highlighted(self, event):
+        event.stop()
+        self.show_reason()
+
+    def on_data_table_row_selected(self, event):
+        event.stop()
+        row = self.rows[int(event.row_key.value)]
+        entry = Entry((row['name'] + ' | Disk history',), row['series'], row['detail'], 'disk_trend')
+        self.app.open_entry(entry, self.data)
+
+
+class DiskChecksDialog(ModalScreen):
+    """One explicit run against the current inventory. Keep finished reads on stop."""
+    BINDINGS = [Binding('escape', 'stop_or_back', 'Stop / Back')]
+
+    def __init__(self, data):
+        super().__init__()
+        self.data = data
+        self.source = data['disks']
+        self.targets = [row['binding'] for row in self.source['rows'] if row['binding']]
+        self.results = {}
+        self.entries = []
+        self.read_task = None
+        self.stopped = False
+
+    def compose(self):
+        with Vertical(classes='dialog'):
+            yield Static('Disk health', classes='dialog-title')
+            yield Static('', id='disk-progress', classes='hint')
+            yield DataTable(cursor_type='row', zebra_stripes=True)
+            with ActionBar(classes='buttons'):
+                yield Button('Stop', id='stop-disks')
+                yield Button('Disk history', id='disk-history', disabled=True)
+
+    def on_mount(self):
+        self.app.disk_checks = self.results
+        self.read_task = asyncio.create_task(self.collect())
+
+    async def collect(self):
+        from .system_resource_views import disk_assessment
+
+        last_result = ''
+        for index, binding in enumerate(self.targets, 1):
+            self.query_one('#disk-progress', Static).update(literal(
+                f"Reading {binding['name']} ({index}/{len(self.targets)}) | Esc to stop" + last_result))
+            report = await ui_collection.checked_disk_health(binding)
+            self.results[binding['device']] = report
+            label, reason, _ = disk_assessment(report)
+            last_result = f" | Last result for {binding['name']} | {label} | {reason}"
+        self.show_results()
+
+    async def action_stop_or_back(self):
+        if self.entries:
+            self.dismiss()
+            return
+        self.stopped = True
+        self.read_task.cancel()
+        await asyncio.gather(self.read_task, return_exceptions=True)
+        self.show_results()
+
+    async def on_button_pressed(self, event):
+        event.stop()
+        if event.button.id == 'disk-history' and self.entries:
+            self.app.push_screen(DiskHistoryDialog(self.data))
+            return
+        await self.action_stop_or_back()
+
+    async def on_unmount(self):
+        if self.read_task and not self.read_task.done():
+            self.read_task.cancel()
+            await asyncio.gather(self.read_task, return_exceptions=True)
+
+    def on_resize(self):
+        if self.entries:
+            self.show_results()
+
+    def on_screen_resume(self):
+        if self.entries:
+            self.show_results()
+
+    def show_results(self):
+        from .workspace import disk_rows
+
+        table = self.query_one(DataTable)
+        selected = self.entries[table.cursor_row].original if self.entries else None
+        priority = {'Warning': 0, 'Review': 1, 'Reported pass': 3}
+        self.entries = sorted(disk_rows(self.source, self.results),
+                              key=lambda item: priority.get(item.cells[2], 2))
+        review = sum(item.cells[2] in {'Warning', 'Review'} for item in self.entries)
+        passed = sum(item.cells[2] == 'Reported pass' for item in self.entries)
+        unknown = len(self.entries) - review - passed
+        title = 'Stopped' if self.stopped else 'Disk health'
+        if self.source['state'] != 'available':
+            title += ' | Partial inventory'
+        compact = self.app.size.width < 64
+        summary = (f'{review} review | {unknown} unresolved | {passed} reported pass' if compact else
+                   f'{review} for review | {unknown} unresolved | {passed} reported pass')
+        self.query_one('.dialog-title', Static).update(literal(f'{title} | {summary}'))
+        table.clear(columns=True)
+        table.add_column('Disk', width=15)
+        table.add_column('Health', width=14)
+        if not compact:
+            table.add_column('Reason', width=int(self.app.size.width * .96) - 41)
+        for index, entry in enumerate(self.entries):
+            cells = [entry.original['name'], entry.cells[2]]
+            if not compact:
+                cells.append(self.reason(entry))
+            table.add_row(*(literal(cell) for cell in cells), key=str(index))
+            if entry.original is selected:
+                table.move_cursor(row=index)
+        self.query_one('#stop-disks', Button).label = 'Back'
+        self.query_one('#disk-history', Button).disabled = False
+        table.focus()
+        self.show_reason()
+
+    @staticmethod
+    def reason(entry):
+        detail = entry.detail
+        if entry.cells[2] == 'Not checked':
+            return 'Stopped before a result was available.'
+        return detail.get('Follow-up') or detail.get('Health result') or detail['Next check']
+
+    def show_reason(self):
+        entry = self.entries[self.query_one(DataTable).cursor_row]
+        hint = self.query_one('#disk-progress', Static)
+        hint.styles.max_height = 1 if self.app.size.height < 14 else 3
+        reason = self.reason(entry)
+        if (entry.detail.get('Follow-up') and self.app.size.height >= 14
+                and len(reason) <= int(self.app.size.width * .96) - 41):
+            reason = entry.detail['Next check']
+        hint.update(literal(reason + ' | Enter opens disk details and mount paths.'))
+
+    def on_data_table_row_highlighted(self, event):
+        event.stop()
+        if self.entries:
+            self.show_reason()
+
+    def on_data_table_row_selected(self, event):
+        event.stop()
+        if self.entries:
+            self.app.open_entry(self.entries[int(event.row_key.value)], self.data)
+
+
 class DeviceHealthDialog(ModalScreen):
     BINDINGS = [Binding('escape', 'dismiss', 'Close')]
 
-    def __init__(self, selector, mount_id):
+    def __init__(self, selector=None, mount_id=None, *, raid_member=None, current_member=None, disk=None, on_result=None):
         super().__init__()
+        self.disk = disk
+        self.on_result = on_result
         self.selector = selector
         self.mount_id = mount_id
+        self.raid_member = raid_member
+        self.current_member = current_member
         self.read_task = None
 
     def compose(self):
@@ -944,10 +1501,24 @@ class DeviceHealthDialog(ModalScreen):
         from .device_health import detail
 
         try:
-            report = await ui_collection.collect_device_health(self.selector, self.mount_id)
-            text = detail_text(detail(report))
+            if self.disk is not None:
+                report = await ui_collection.checked_disk_health(self.disk)
+                text = detail_text(detail(report))
+                self.on_result(report)
+            elif self.current_member is not None:
+                from .raid_disk_history import CURRENT_SCOPE
+
+                report = await ui_collection.collect_current_raid_member_health(*self.current_member)
+                text = detail_text({'Historical relationship': CURRENT_SCOPE, **detail(report)})
+            elif self.raid_member is None:
+                report = await ui_collection.collect_device_health(self.selector, self.mount_id)
+                text = detail_text(detail(report))
+            else:
+                report = await ui_collection.collect_raid_member_health(self.raid_member)
+                text = detail_text(detail(report))
         except (OSError, ValueError, TimeoutError):
-            text = 'The device health read could not be completed.'
+            text = ('The current member could not be verified or read.' if self.current_member is not None
+                    else 'The device health read could not be completed.')
         self.query_one('#device-health-result', Static).update(Text(text))
 
     def on_button_pressed(self, event):
@@ -1054,6 +1625,8 @@ class FaultlensApp(App):
     Screen { background: $surface; }
     #status-line { height: 1; padding: 0 1; background: $boost; color: $text-muted; }
     #operation-notice { height: 1; padding: 0 1; }
+    #sections { height: 1fr; }
+    #sections.compact Tab { padding: 0 0 0 1; }
     TabPane { padding: 0 1; }
     .summary { height: auto; max-height: 5; padding: 0 1; }
     .selected-evidence { height: auto; max-height: 5; background: $boost; padding: 0 1; }
@@ -1072,6 +1645,7 @@ class FaultlensApp(App):
     .buttons Button:disabled { background: $panel; color: $text-disabled; }
     ActionBar.buttons { grid-columns: 1fr; grid-rows: 1; grid-gutter: 0 1; }
     ActionBar.buttons Button { width: 100%; min-width: 0; margin: 0; }
+    StorageActions.buttons Button { padding: 0; }
     #raw-scalar { height: 1fr; }
     #http-result-scroll { height: auto; max-height: 9; }
     #http-evidence { padding: 0; border: none; }
@@ -1089,6 +1663,7 @@ class FaultlensApp(App):
         if session is None: self.session.settings=Settings.administrator_defaults()
         self.page=0; self.snapshots={}; self.snapshot_options={}; self.entries={}; self.notice=''; self.job=None
         self.table_models={}; self.rendered_tables={}
+        self.disk_checks = {}
         self.evidence_selection=None;self.inquiry_anchor=None;self.active_source_page=0;self.keep_inquiry_once=False
         self.initial_collect=initial_collect; self.search_query=''
         self.collection_attempts={}; self.collection_states={}; self.closing=False; self.workspace_ready=False
@@ -1110,15 +1685,15 @@ class FaultlensApp(App):
         yield Static('Evidence: not collected',id='status-line',markup=False)
         yield Static('',id='operation-notice',markup=False)
         with WorkspaceTabs(initial='page-0',id='sections'):
-            for page,title in enumerate(TABS):
+            for page,title in TABS.items():
                 with TabPane(title,id='page-'+str(page)):
                     if page==0: yield from self.section_widgets(page)
-        yield Footer()
+        yield WorkspaceFooter()
 
     def section_widgets(self,page):
         yield Static('',id='summary-'+str(page),classes='summary',markup=False)
         yield DataTable(id='grid-'+str(page),cursor_type='row',zebra_stripes=True)
-        if page in {3,4,5,6,7}: yield Static('',id='selected-evidence-'+str(page),classes='selected-evidence',markup=False)
+        if page in {3,4,5,6,7,STORAGE}: yield Static('',id='selected-evidence-'+str(page),classes='selected-evidence',markup=False)
 
     def on_mount(self):
         self.populate(self.page)
@@ -1131,6 +1706,8 @@ class FaultlensApp(App):
         self.ensure_snapshot()
 
     def on_resize(self,event):
+        for tabs in self.query('#sections'):
+            tabs.set_class(event.size.width < 85, 'compact')
         for widget in self.query('.summary'): widget.display=event.size.height>=16
         for widget in self.query('.selected-evidence'): widget.display=event.size.height>=20
         self.call_after_refresh(self.relayout)
@@ -1146,9 +1723,8 @@ class FaultlensApp(App):
 
     def data(self,page=None):
         page=self.page if page is None else page
-        if page==6:return self.evidence_selection.report if self.evidence_selection else self.snapshots.get(5) or self.snapshots.get(self.active_source_page)
-        if page==3:return self.snapshots.get(5)
-        return self.snapshots.get(page)
+        if page==6:return self.evidence_selection.report if self.evidence_selection else self.snapshots.get(5) or self.snapshots.get(snapshot_page(self.active_source_page))
+        return self.snapshots.get(snapshot_page(page))
 
     def last_source(self):return 5 if self.snapshots.get(5) is not None else self.active_source_page
 
@@ -1171,9 +1747,9 @@ class FaultlensApp(App):
                 model=(model[0],[anchor_row,*model[1]])
             self.table_models[page]=(data,options,model)
         columns,entries=model
-        if data is None and page<7 and page!=3 and not (page==5 and self.session.settings.investigation_mode): entries=[collection_entry(page,self.collection_states.get(page,'not_collected'))]
+        if data is None and page not in {3,7} and not (page==5 and self.session.settings.investigation_mode): entries=[collection_entry(page,self.collection_states.get(snapshot_page(page),'not_collected'))]
         elif data is None and page==5 and self.session.settings.investigation_mode:
-            status=collection_entry(page,self.collection_states.get(page,'not_collected'))
+            status=collection_entry(page,self.collection_states.get(snapshot_page(page),'not_collected'))
             entries=entries[:-1]+[replace(status,cells=(status.cells[0],status.cells[1],status.cells[2],'Choose an inquiry or refresh/retry'))]
         if page==7:
             from .investigation_flow import availability
@@ -1183,7 +1759,7 @@ class FaultlensApp(App):
             state=collection_entry(3,self.collection_states[5])
             entries=[replace(state,cells=(*state.cells,'Inquiry evidence not assessed')),*entries]
         self.entries[page]=entries
-        view=(self.size.width,self.collection_states.get(page),self.settings_store is not None)
+        view=(self.size.width,self.collection_states.get(snapshot_page(page)),self.settings_store is not None)
         rendered=self.rendered_tables.get(page)
         if rendered is None or rendered[0] is not model or rendered[1]!=view:
             table.clear(columns=True)
@@ -1191,7 +1767,12 @@ class FaultlensApp(App):
             if self.size.width<70 and len(columns)>2:
                 visible=[0,1,2] if page in {0,1,2,4} else [0,1]
             usable=max(12,self.size.width-6-2*len(visible))
-            if len(visible)==3:
+            if page == STORAGE and len(visible) == 2:
+                widths = [usable - 11, 11]
+            elif page == STORAGE and len(visible) == 3:
+                label, assessment = max(18, usable // 4), 12
+                widths = [label, assessment, usable - label - assessment]
+            elif len(visible)==3:
                 widths=[max(4,int((usable-9)*0.55)),max(4,usable-9-int((usable-9)*0.55)),9]
             else:
                 weights=({2:[0.45,0.55],4:[0.25,0.23,0.15,0.37] if page<3 else [0.27,0.19,0.39,0.15] if page in {5,6} else [0.34,0.18,0.18,0.30],5:[0.08,0.18,0.16,0.17,0.41]})[len(visible)]
@@ -1212,6 +1793,8 @@ class FaultlensApp(App):
         elif page==6 and self.evidence_selection:
             from .investigation_flow import selected_scope
             summary=literal('Pinned selection: '+self.evidence_selection.entry.cells[0]+' | '+selected_scope(self.evidence_selection))
+        elif page == STORAGE and data:
+            summary = literal(storage_coverage(entries)['Summary'])
         elif page<3 and data:
             from .current_views import build
             view=build(data,('status','health','network')[page])
@@ -1236,7 +1819,8 @@ class FaultlensApp(App):
 
     def update_status(self):
         data=self.data()
-        source_page=(self.evidence_selection.page if self.evidence_selection else self.last_source()) if self.page==6 else 5 if self.page==3 else self.page
+        source_page=(self.evidence_selection.page if self.evidence_selection else self.last_source()) if self.page==6 else self.page
+        source_page = snapshot_page(source_page)
         stale=(source_page in self.snapshot_options and self.snapshot_options[source_page]!=asdict(self.session.settings))
         collection=self.collection_states.get(source_page)
         if self.page==7:
@@ -1266,16 +1850,19 @@ class FaultlensApp(App):
         notice.update(literal(message))
 
     def select_page(self,page): self.query_one('#sections',TabbedContent).active='page-'+str(page)
-    def action_previous_tab(self): self.select_page((self.page-1)%8)
-    def action_next_tab(self): self.select_page((self.page+1)%8)
+    def action_previous_tab(self): self.select_page(TAB_ORDER[TAB_ORDER.index(self.page) - 1])
+    def action_next_tab(self): self.select_page(TAB_ORDER[(TAB_ORDER.index(self.page) + 1) % len(TAB_ORDER)])
     async def on_tabbed_content_tab_activated(self,event):
         sections=self.query_one('#sections',TabbedContent)
         if event.tabbed_content is not sections or event.pane.id!=sections.active: return
         page=int(event.pane.id.removeprefix('page-'))
         if not self.query('#grid-'+str(page)):
             await event.pane.mount(*self.section_widgets(page))
+            event.pane.query_one('.summary').display = self.size.height >= 16
+            for widget in event.pane.query('.selected-evidence'):
+                widget.display = self.size.height >= 20
         if event.pane.id!=sections.active: return
-        if page in {0,1,2,4,5}:self.active_source_page=page
+        if page in {0,1,2,4,5,STORAGE}:self.active_source_page=page
         if page!=self.page: self.page=page; self.populate(self.page)
         self.update_status()
         self.query_one('#grid-'+str(self.page),DataTable).focus()
@@ -1283,50 +1870,63 @@ class FaultlensApp(App):
 
     def ensure_snapshot(self):
         if self.query_one('#sections',TabbedContent).active!='page-'+str(self.page): return
-        if not self.workspace_ready or not self.initial_collect or self.closing or self.page>=6 or self.job is not None:return
+        if not self.workspace_ready or not self.initial_collect or self.closing or self.page in {6,7} or self.job is not None:return
         if self.page==3:
             if self.snapshots.get(5) is None and self.collection_attempts.get(5)!=asdict(self.session.settings):self.action_refresh()
             return
         if self.page==5 and self.keep_inquiry_once and self.snapshots.get(5) is not None:
             self.keep_inquiry_once=False;return
         options=asdict(self.session.settings)
-        if self.page in self.snapshots and self.snapshot_options.get(self.page)==options: return
+        source = snapshot_page(self.page)
+        if source in self.snapshots and self.snapshot_options.get(source)==options: return
         # Failed/cancelled reads need r to retry; tab events must never create a loop.
-        if self.collection_attempts.get(self.page)!=options: self.action_refresh()
+        if self.collection_attempts.get(source)!=options: self.action_refresh()
 
     def action_refresh(self):
         if self.job is not None: self.notice='Collection already running. Esc cancels.'; self.update_status(); return
-        if self.page>=6: self.notice='This section does not collect. Choose a source section.'; self.update_status(); return
-        page=5 if self.page==3 else self.page; options=replace(self.session.settings)
+        if self.page in {6,7}: self.notice='This section does not collect. Choose a source section.'; self.update_status(); return
+        page=snapshot_page(self.page); options=replace(self.session.settings)
         self.collection_attempts[page]=asdict(options)
         self.collection_states[page]='loading'
+        if page == 0:
+            self.disk_checks.clear()
         self.snapshots.pop(page,None); self.populate(self.page)
-        self.notice='Collecting '+TABS[page]+'... Esc cancels; q exits.'; self.update_status()
+        label = 'System and Storage' if page == 0 else TABS[page]
+        self.notice = 'Collecting ' + label + '... Esc cancels. q exits.'
+        self.update_status()
         self.job=asyncio.create_task(self.load(page,options))
+        # A task cancelled before its first await may never enter load().
+        self.job.add_done_callback(lambda job: self.finish_load(page, job))
 
     async def load(self,page,options):
-        cancelled=False
         try:
             value=await self.collector(page,options)
             self.snapshots[page]=value; self.snapshot_options[page]=asdict(options)
             self.table_models.clear()
             self.collection_states[page]='completed'
             self.notice=''
-        except asyncio.CancelledError:
-            self.collection_states[page]='cancelled'
-            cancelled=True; self.notice='Collection cancelled. Press r to retry; no replacement snapshot retained.'
         except Exception as error:
             self.collection_states[page]='failed'
-            self.notice=ui_collection.failure_message(TABS[page],error)
-        finally:
-            self.job=None
-            if self.is_running:
-                self.populate(self.page); self.update_status()
-                if not cancelled: self.call_later(self.ensure_snapshot)
+            self.notice=ui_collection.failure_message('System and Storage' if page == 0 else TABS[page],error)
+
+    def finish_load(self, page, job):
+        if self.job is not job:
+            return
+        self.job = None
+        if job.cancelled():
+            self.collection_states[page] = 'cancelled'
+            self.notice = 'Collection cancelled. Press r to retry.'
+        if self.is_running and not self.closing:
+            self.populate(self.page)
+            self.update_status()
+            if not job.cancelled():
+                self.call_later(self.ensure_snapshot)
 
     async def action_cancel(self):
-        if self.job is not None:
-            self.job.cancel(); await self.job
+        job = self.job
+        if job is not None:
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
     async def action_quit(self): self.closing=True; await self.action_cancel(); self.exit(0)
     async def action_interrupt(self):
         focused=self.screen.focused
@@ -1351,13 +1951,20 @@ class FaultlensApp(App):
         return entries[table.cursor_row] if entries else None
 
     def on_data_table_row_highlighted(self,event):
-        if len(self.screen_stack)!=1 or self.page not in {3,4,5,6,7} or event.data_table.id!='grid-'+str(self.page): return
+        if len(self.screen_stack)!=1 or self.page not in {3,4,5,6,7,STORAGE} or event.data_table.id!='grid-'+str(self.page): return
         rows=self.entries.get(self.page,[])
         if not rows or not 0<=event.cursor_row<len(rows): return
         entry=rows[event.cursor_row];detail=entry.detail or {}
         text=Text()
         if self.page==7:
             text.append(literal(entry.cells[2]))
+        elif self.page == STORAGE:
+            if entry.kind == 'raid_array':
+                text.append('First check | ', style='bold').append(literal(detail['First check']))
+            elif entry.kind == 'filesystem':
+                text.append(literal(entry.cells[2])).append('\nCheck file growth, inode use and retention on this mount.')
+            else:
+                text.append(literal(entry.cells[2])).append('\n').append(literal(detail.get('What it means', '')))
         elif self.page==4 and entry.kind=='history_event':
             text.append(literal('Recorded: '+entry.original['time']+' | '+entry.original['message_excerpt']))
             text.append('\nEnter opens the retained message and period actions; a report is not an independent incident.')
@@ -1400,7 +2007,7 @@ class FaultlensApp(App):
 
     def action_evidence(self):
         entry=self.selected()
-        if entry and self.data() is not None and entry.kind!='setting':self.show_evidence(entry,self.data())
+        if entry and self.data() is not None and entry.kind not in {'setting', 'check_disks', 'disk_history'}:self.show_evidence(entry,self.data())
 
     def open_network_logs(self,issue=None,*,data=None):
         issue=issue or {};window=issue.get('window')
@@ -1445,6 +2052,11 @@ class FaultlensApp(App):
 
     def open_entry(self,entry,data):
         if entry.context is not None: data=entry.context
+        if entry.kind in {'check_disks', 'disk_history'}:
+            if (self.page == STORAGE and len(self.screen_stack) == 1 and data is self.snapshots.get(0)
+                    and entry.original is data['disks']):
+                self.push_screen(DiskChecksDialog(data) if entry.kind == 'check_disks' else DiskHistoryDialog(data))
+            return
         if entry.kind=='port_accessibility':self.push_screen(PortsDialog());return
         if entry.kind=='firewall_state':self.push_screen(FirewallDialog());return
         if entry.kind in {'port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources'}:self.push_screen(SourceDialog(entry,data));return
@@ -1492,8 +2104,8 @@ class FaultlensApp(App):
         elif entry.kind=='journal_record': self.push_screen(RecordsDialog(data,record=entry.original))
         elif entry.kind=='service': self.push_screen(ServiceDialog(entry,data))
         elif entry.kind=='raw': self.push_screen(RawDialog(entry.original))
-        elif entry.kind in {'omitted_boots', 'sysstat', 'dns_investigation'}: self.push_screen(SourceDialog(entry,data))
-        elif entry.kind in {'system_changes','root_cause_overview','investigation_details','historical_baseline','ports_rule_order','firewall_firewalld','firewall_firewalld_policies','firewall_firewalld_rich','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','retained_report','service_messages','finding_group','sockets','atop','pstore','pstore_archive','ssh_analysis','firewall_analysis','event_search','analysis','timeline','observations','interfaces','failed_services','scope_details','login_sessions','processes','filesystems'}:
+        elif entry.kind in {'omitted_boots', 'sysstat', 'dns_investigation', 'raid_history', 'raid_current_matches'}: self.push_screen(SourceDialog(entry,data))
+        elif entry.kind in {'system_changes','root_cause_overview','investigation_details','historical_baseline','ports_rule_order','firewall_firewalld','firewall_firewalld_policies','firewall_firewalld_rich','port_services','ports_report','ports_listeners','ports_translations','ports_policy','ports_addresses','ports_routes','ports_sources','firewall_report','firewall_rules','firewall_chains','firewall_sets','firewall_jails','firewall_bans','firewall_sources','ssh_report','ssh_users','ssh_peers','ssh_timeline','network_issues','network_context','network_addresses','network_routes','network_samples','socket_owners','retained_report','service_messages','finding_group','sockets','atop','pstore','pstore_archive','ssh_analysis','firewall_analysis','event_search','analysis','timeline','observations','interfaces','failed_services','scope_details','login_sessions','processes','filesystems','disks','raid_arrays','raid_members'}:
             self.push_screen(SourceDialog(entry,data))
         else: self.push_screen(DetailDialog(entry,data))
 
@@ -1530,10 +2142,11 @@ class FaultlensApp(App):
             'Esc closes a dialog or cancels collection; e opens unchanged original evidence; r explicitly refreshes.',
             'Search moves the table cursor without filtering. q quits.',
             'Ctrl-C copies marked text or interrupts if there is no selection. F6 copies the highlighted table row.'],
-            'Questions':['Investigate offers Problems now, A selected period, and Before restart. Boot is an optional filter.',
+            'Questions':['Storage opens current RAID and filesystem readings. System and Storage refresh together.',
+            'Investigate offers Problems now, A selected period, and Before restart. Boot is an optional filter.',
             'Period queries may cross restarts. Current readings cannot establish past conditions.'],
             'Collection':['Source sections load when opened and reuse their snapshot; r refreshes. Changed options load on the next visit.',
-            'Read-only coverage defaults on. System-only journal scope and dated Atop replay remain explicit. Preferences save per user; diagnostic evidence is never saved.',
+            'Read-only coverage defaults on. System-only journal scope and dated Atop replay remain explicit. Preferences exclude evidence. Disk recordings are opt-in.',
             'Tables retain the latest bounded snapshot for each source section; timestamps and changed options remain visible.'],
             'Confidence':'A reported event is not a confirmed cause. Missing evidence is not an all-clear.'}
         self.push_screen(DetailDialog(Entry(('Keyboard and evidence help',),detail,detail),None))
@@ -1542,7 +2155,9 @@ class FaultlensApp(App):
         from .workspace import Entry
         data=self.data()
         if data:
-            if self.page<3:
+            if self.page == STORAGE:
+                detail = storage_coverage(self.entries[STORAGE])
+            elif self.page<3:
                 from .current_views import build
                 detail=build(data,('status','health','network')[self.page])['detail']
             else: detail=guide(data)

@@ -40,7 +40,10 @@ def terminal_check(interrupt=False):
         deadline=time.monotonic()+15
         while process.poll() is None and time.monotonic()<deadline:
             if select.select([master],[],[],0.05)[0]: os.read(master,65536)
-        if process.wait(timeout=2)!=(130 if interrupt else 0): raise ValueError('Installed terminal exit failed')
+        code = process.wait(timeout=2)
+        expected = 130 if interrupt else 0
+        if code != expected:
+            raise ValueError(f'Installed terminal exit returned {code}, expected {expected}')
         if termios.tcgetattr(slave)!=before: raise ValueError('Installed terminal was not restored')
     finally:
         if process.poll() is None: process.kill();process.wait()
@@ -57,10 +60,19 @@ async def workspace_check():
         if app.collection_states[0]!='completed': raise ValueError('Installed System collector failed')
         from textual.widgets import DataTable
         from faultlens.textual_app import SourceDialog
-        for kind in ('processes','filesystems'):
-            app.query_one('#grid-0',DataTable).move_cursor(row=next(i for i,row in enumerate(app.entries[0]) if row.kind==kind))
+        from faultlens.workspace import STORAGE
+        snapshot = app.snapshots[0]
+        for page, kind in ((0, 'processes'), (STORAGE, 'filesystems'), (STORAGE, 'disks'), (STORAGE, 'raid_arrays')):
+            if app.page != page:
+                app.select_page(page)
+                await pilot.pause()
+            if app.data(page) is not snapshot or app.job is not None:
+                raise ValueError('Installed Storage did not reuse the System snapshot')
+            index = next(i for i, row in enumerate(app.entries[page]) if row.kind == kind)
+            app.query_one(f'#grid-{page}', DataTable).move_cursor(row=index)
             app.action_open();await pilot.pause(0.01)
-            if not isinstance(app.screen,SourceDialog):raise ValueError('Installed resource source did not open: '+kind)
+            if not isinstance(app.screen,SourceDialog) or app.screen.entry.kind != kind:
+                raise ValueError('Installed resource source did not open: '+kind)
             await pilot.press('escape')
         app.select_page(2)
         async with asyncio.timeout(20):
@@ -127,7 +139,18 @@ raise SystemExit(driver.main())
 """)
         options=['--iterations','2'] if driver=='benchmark' else []
         result=capture([sys.executable,'-I','-B',str(wrapper),*options,'--json'],timeout=timeout,limit=4194304)
-        if result.state!='completed' or result.returncode!=0: raise ValueError('Installed resource gate failed: '+driver+' '+result.state)
+        if result.state != 'completed':
+            raise ValueError(f'Installed resource gate failed: {driver} {result.state}')
+        if result.returncode != 0:
+            # Only the fixture tree contains the bounded diagnostic formatter.
+            # Never forward raw subprocess output to the package job log.
+            sys.path.append('/source')
+            try:
+                from tests.resource_diagnostics import failure_lines
+                summary = ' | '.join(failure_lines(result)[:4]) or 'No valid measurements'
+            finally:
+                sys.path.pop()
+            raise ValueError(f'Installed resource gate failed: {driver} exit {result.returncode} | {summary}')
         data=json.loads(result.stdout)
         if driver=='benchmark':
             if len(data['commands'])!=34 or not all(row['within_regression_budget'] for row in data['commands'].values()):
@@ -207,8 +230,8 @@ def main():
             raise ValueError('Installed SSH statistics contract failed')
         if options[0] in {'status','health'} and any(
                 data.get(key,{}).get('state') not in {'available','partial','unavailable'}
-                or not isinstance(data.get(key,{}).get('rows'),list) for key in ('processes','filesystems')):
-            raise ValueError('Installed process/filesystem source contract failed')
+                or not isinstance(data.get(key,{}).get('rows'),list) for key in ('processes','filesystems','disks')):
+            raise ValueError('Installed process, filesystem or disk source contract failed')
         if options[0]=='network' and (len(data.get('network_samples',[]))!=3
                 or not isinstance(data.get('network_review',{}).get('cards'),list)
                 or any(data.get('network_context',{}).get('sources',{}).get(key,{}).get('state') not in {'available','unavailable'}

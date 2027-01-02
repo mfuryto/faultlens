@@ -1,0 +1,11 @@
+[Unit]
+Description=Record RAID member disk identities every fifteen minutes for FaultLens
+
+[Timer]
+OnActiveSec=30s
+OnCalendar=*-*-* *:0/15:00
+AccuracySec=10s
+Persistent=yes
+
+[Install]
+WantedBy=timers.target
